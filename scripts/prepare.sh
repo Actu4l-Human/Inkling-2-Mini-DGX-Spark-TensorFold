@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Prepare this Spark to serve stock, Derisked or Unbound V3 with TensorFold's Zig engine (tensorfold-native, one GPU):
+# Prepare this Spark to serve stock, Derisked or Unbound with TensorFold's Zig engine (tensorfold-native, one GPU):
 #   1. preflight: docker, the GPU, memory, disk
 #   2. the image: tensorfold-native built from TensorFold (TF_REPO at TF_REF, PR #4441's Inkling 2 Mini CUDA engine) plus
 #      patches/*.patch with Zig, on NVIDIA's PyTorch container (kernels are embedded in the binary), with libtfgrammar.so
 #      built from the same patched tree over xgrammar v0.2.8 (commit pinned), and the JPEG and WebP decoders for
 #      image inputs (libjpeg-turbo 3.1.4.1, libwebp 1.6.0).
-#   3. the checkpoint in MODEL_DIR: stock and Unbound V3 (pinned revisions) are fetched by
-#      scripts/fetch.sh when incomplete; the local Derisked folder is never downloaded. Its config must be
-#      inkling2_loop, and the target shard and mtp.safetensors must match their pinned SHA-256. The hashes are taken
+#   3. the checkpoint in MODEL_DIR: stock uses its original pin; Unbound resolves the current Hub revision
+#      (or a cached snapshot); the local Derisked folder is never downloaded. Its config must be
+#      inkling2_loop, and the target shard and mtp.safetensors must match their expected SHA-256. The hashes are taken
 #      once and kept in STATE_DIR by size and mtime, so later runs skip them.
 # ./start.sh runs this by itself when needed. Safe to re-run: every step skips work that is already done.
 # Pass --rebuild to rebuild the image from scratch, --rehash to hash the weights again.
@@ -29,6 +29,7 @@ done
 mkdir -p "$KERNEL_CACHE" "$STATE_DIR"
 exec 9>"$STATE_DIR/prepare.lock"
 flock -n 9 || die "another prepare.sh is already running; wait for it or stop it"
+sync_unbound sync
 
 log "Preflight checks"
 _mem_here=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
@@ -149,6 +150,7 @@ docker run --rm --network none --entrypoint test "$IMAGE" -x /opt/tensorfold/nat
 log "Image $IMAGE: tensorfold-native, kernel set present"
 
 if [[ "${MODEL_FETCH:-0}" == 1 ]] && ! model_files_ready; then
+  [[ "$MODEL_VARIANT" != unbound ]] || die "resolved Unbound snapshot is incomplete"
   log "$MODEL_LABEL is not complete in $MODEL_DIR: fetching it (about 20 GB, resumable)"
   ./scripts/fetch.sh "$MODEL_DIR"
 fi

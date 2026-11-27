@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Download the selected stock or Unbound V3 checkpoint (pinned revision) into MODEL_DIR,
+# Download the selected stock checkpoint or resolve and sync the latest Unbound checkpoint,
 # or with `drafter` the DFlash2 draft model (incoai/Inkling-2-Mini-DFlash2, a pinned revision) into DRAFTER_DIR.
 # Resumable (curl -C -); the weights are checked against the hub's SHA-256 by scripts/prepare.sh.
 # Usage: scripts/fetch.sh [DIR]  |  scripts/fetch.sh drafter [DIR]   (HF_TOKEN is sent when set; both repos are public)
@@ -12,6 +12,11 @@ if [[ "${1:-}" == drafter ]]; then
   REV="$DRAFTER_REV"
   FILES=(config.json README.md "$DRAFTER_NAME")
 else
+  if [[ "$MODEL_VARIANT" == unbound ]]; then
+    if [[ -n "${1:-}" ]]; then UNBOUND_MODEL_ROOT="$1"; fi
+    sync_unbound sync
+    exit 0
+  fi
   [[ "$MODEL_VARIANT" != derisked ]] || die "Derisked is a local checkpoint; download it separately or select stock/unbound"
   DIR="${1:-$MODEL_DIR}"
   REPO="$HF_REPO"

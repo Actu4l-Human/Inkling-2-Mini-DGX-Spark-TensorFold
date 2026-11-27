@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Serve stock Inkling-2-Mini, local Derisked or Unbound V3 (MODEL_VARIANT) with TensorFold's Zig engine on one DGX Spark: runs
+# Serve stock Inkling-2-Mini, local Derisked or Unbound (MODEL_VARIANT) with TensorFold's Zig engine on one DGX Spark: runs
 # scripts/prepare.sh when the image or the checkpoint check is not current, launches tensorfold-native serve on port
 # 8888 with the DFlash2 draft model (incoai/Inkling-2-Mini-DFlash2; DRAFTER=dspark: the checkpoint's own DSpark head),
 # waits until the OpenAI API answers, then runs a smoke test.
@@ -8,7 +8,7 @@
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
 #   ./start.sh                         # up to 8 requests at once, a 262,144-token window, DFlash2 drafts
 #   ./start.sh restart                 # stop, then start again; the new arguments are checked before stopping
-#   MODEL_VARIANT=unbound ./start.sh restart   # fetch and serve the pinned Unbound V3 checkpoint
+#   MODEL_VARIANT=unbound ./start.sh restart   # check for and serve the latest compatible Unbound checkpoint
 #   ./start.sh restart --parallel 2 --context 131072
 #   CONTEXT=131072 ./start.sh restart  # a shorter window leaves memory for more streams or the prompt cache
 #   DRAFTS=0 ./start.sh restart        # no drafter (--no-drafts)
@@ -19,7 +19,7 @@
 # Settings, from the environment or ./.env (scripts/config.sh):
 #   serving  CONTEXT, PARALLEL, MAX_TOKENS, THINKING, REASONING_EFFORT, DRAFTS, DRAFTER, VISION, VISION_URLS,
 #            VISION_MAX_IMAGES, VISION_IMAGE_TOKENS, TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
-#   model    MODEL_VARIANT (stock | derisked | unbound), MODEL_FETCH, MODEL_DIR, MODEL_LABEL, SHARD_SHA256
+#   model    MODEL_VARIANT (stock | derisked | unbound), MODEL_FETCH, MODEL_DIR, MODEL_LABEL, HF_REVISION
 #   files    DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, NATIVE_FP_DECODE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
@@ -107,6 +107,18 @@ if (( ! DRY )) && [[ "$MODE" == start ]] && running; then
 fi
 
 step 1 "Setup: image and checkpoint"
+if [[ "$MODEL_VARIANT" == unbound ]]; then
+  if [[ "${PREPARE:-auto}" == 0 ]]; then
+    sync_unbound cached
+  elif (( DRY )); then
+    sync_unbound plan
+  else
+    sync_unbound sync
+  fi
+  if (( ! DRY )) && [[ "${PREPARE:-auto}" == 0 && "$(prepared_state 2>/dev/null)" != "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]]; then
+    die "Unbound snapshot is not prepared; use PREPARE=auto (MODEL_FETCH=0 for offline use)"
+  fi
+fi
 if [[ "${PREPARE:-auto}" == 1 || ( "${PREPARE:-auto}" != 0 && "$(prepared_state 2>/dev/null)" != "$(cat "$PREPARED_MARKER" 2>/dev/null)" ) ]]; then
   if (( DRY )); then log "DRY_RUN: scripts/prepare.sh would run now"
   else
@@ -271,6 +283,7 @@ cat <<EOF
     API      http://${IP:-<spark-address>}:$PORT/v1   (model: $SERVED)
     Loaded   in ${LOADED_S}s · ${avail_gb} GiB was free
     Model    $MODEL_DIR ($QUANT_LABEL)
+    Revision ${UNBOUND_RESOLVED_REV:-${HF_REVISION:-local}}
     Window   $(arg_value --context) tokens · $(arg_value --parallel) at once · $KV_DTYPE KV · drafts $(drafts_label)
     Logs     docker logs -f $CONTAINER_NAME
     Restart  ./start.sh restart

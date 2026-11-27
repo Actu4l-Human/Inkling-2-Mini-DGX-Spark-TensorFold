@@ -165,9 +165,9 @@ Prefill doesn't depend on the drafter.
 - Docker with the NVIDIA Container Toolkit, and your user in the `docker` group.
 - ~40 GB free under Docker's root for the image, plus ~20 GB for the checkpoint and ~1 GB for the DFlash2 draft model.
 
-## Unbound V3 branch (experimental)
+## Unbound branch (experimental)
 
-This fork adds first-class support for [nokeepai/Inkling-2-Mini-Unbound](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound), V3 (revision `1ea729eb5099dbb1f6da28f72ecbb6c1ef73280a`). It uses the native ModelOpt NVFP4 checkpoint, not GGUF or an adapter. The original TensorFold engine pin, CUDA patches and DFlash2 pin are unchanged.
+This fork follows [nokeepai/Inkling-2-Mini-Unbound](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)'s current `main` revision rather than hard-coding a release. It expects the native single-shard ModelOpt NVFP4 checkpoint, not GGUF or an adapter. TensorFold, CUDA patches and DFlash2 remain independently pinned.
 
 ```bash
 git clone --branch unbound https://github.com/Actu4l-Human/Inkling-2-Mini-DGX-Spark-TensorFold.git
@@ -177,15 +177,28 @@ chmod 600 .env
 ./start.sh
 ```
 
-The example selects Unbound V3 with 8 concurrent slots, 262,144 context tokens per slot, DFlash2, native vision, FP8 KV, high reasoning effort, and local-only listening. Missing runtime files are automatically downloaded at the pinned revision and the target shard, original MTP and DFlash2 SHA-256 checks are retained. No model weights are included in this fork.
+The example selects Unbound with 8 concurrent slots, 262,144 context tokens per slot, DFlash2, native vision, FP8 KV, high reasoning effort, and local-only listening. No model weights are included.
 
 | `MODEL_VARIANT` | Checkpoint | Download |
 | --- | --- | --- |
-| `stock` | Original Thinking Machines Inkling-2-Mini | Automatic |
+| `stock` | Original Thinking Machines Inkling-2-Mini | Automatic, original pin |
 | `derisked` | Local Blackfrost Inkling-2-Mini-Derisked | Manual |
-| `unbound` | nokeepai Inkling-2-Mini-Unbound V3 | Automatic |
+| `unbound` | nokeepai Inkling-2-Mini-Unbound | Automatic, latest Hub main by default |
 
-Without an explicit selector the original default remains stock; the legacy `RERISKED=1` / `DERISKED=1` still select Derisked. Explicit `MODEL_VARIANT` wins. To switch without editing the example-derived .env:
+### Updates and rollback
+
+On each actual start/restart (unless already running and no restart requested), the updater obtains the current commit SHA and file metadata from the Hub. Downloads use that immutable commit, not the moving branch. Runtime files are checked against the published LFS SHA-256 or Git blob ID, then stored in a revision-specific snapshot. Unchanged files are reused; verified older snapshots remain on disk. The existing legacy Unbound V3 download is also considered for reuse if its content matches. The standard preparation script still validates model layout, target/MTP and DFlash2 hashes. A failed sync or unsupported layout does not stop the running container. This is not a hot reload; restart to load an update.
+
+```bash
+./start.sh restart                       # check latest, fetch changes and restart
+MODEL_FETCH=0 ./start.sh restart         # offline: use last verified snapshot for selected ref
+HF_REVISION=<commit-or-tag> ./start.sh restart   # optional rollback/explicit ref
+MODEL_VARIANT=unbound ./scripts/fetch.sh        # sync without restarting
+```
+
+Unbound's stable API name is `Inkling-2-Mini-Unbound` unless `SERVED_NAME` is explicitly set. Snapshots default to `$HOME/models/hf/Inkling-2-Mini-Unbound/snapshots/<commit>`. Set `UNBOUND_MODEL_ROOT` to move the cache, or `UNBOUND_IMPORT_DIR` to reuse a preexisting download from another directory. Old snapshots are not automatically removed; monitor disk space. Dry-run resolves metadata only (no weight download); `MODEL_FETCH=0` uses cached metadata. Unbound requires network access to Hugging Face for online updates, Python 3 and curl. `HF_TOKEN` is optional for public files.
+
+Without an explicit selector the original default remains stock; the legacy `RERISKED=1` / `DERISKED=1` still select Derisked. Explicit `MODEL_VARIANT` wins.
 
 ```bash
 MODEL_VARIANT=stock ./start.sh restart
@@ -193,15 +206,13 @@ MODEL_VARIANT=derisked ./start.sh restart
 MODEL_VARIANT=unbound ./start.sh restart
 ```
 
-When migrating an existing .env, back it up and remove any manually pinned `MODEL_DIR`, `MODEL_LABEL`, `SERVED_NAME`, `HF_REPO`, `HF_REVISION`, `SHARD_SHA256`, `MTP_SHA256` or `MODEL_FETCH` settings unless deliberately overriding the selected variant. Explicit settings always win. The example does not contain credentials. The current compiled CLI accepts only named reasoning efforts (`low`, `medium`, `high`, `xhigh`); use `high` rather than passing numeric `0.9` to the CLI.
+When migrating an existing .env, back it up and remove manually pinned `MODEL_DIR`, `MODEL_LABEL`, `SERVED_NAME`, `HF_REPO`, `HF_REVISION`, `SHARD_SHA256`, `MTP_SHA256` and `MODEL_FETCH` settings unless deliberately overriding. Unbound's expected weight hashes are derived from the selected Hub commit, not local hash overrides. The current compiled CLI accepts named reasoning efforts (`low`, `medium`, `high`, `xhigh`); use `high` rather than passing numeric `0.9` to the CLI.
 
-For an existing V3 download in the default directory, startup reuses it. For a deliberate prefetch, run `MODEL_VARIANT=unbound ./scripts/fetch.sh`. The normal preparation path validates the checkpoint. Do not bypass integrity or memory checks.
-
-**Validation status:** architecture and all three weight hashes passed on a DGX Spark using V3. Full inference, vision, structured tool calls, speculative-decoding acceptance and eight-stream performance have not yet been validated for V3. Published upstream benchmarks below describe the stock/Derisked builds, not Unbound. Keep the endpoint behind trusted network controls; use external authorization, least-privilege sandboxing and tool policies for agents. A model's behavior and tool-name filtering are not security boundaries. See the model card and applicable upstream model terms before deployment.
+**Validation status:** V3 architecture and all three weight hashes passed on a DGX Spark. Newer releases must retain the supported runtime file layout and architecture; passing hashes does not guarantee working inference. Full inference, vision, tool calls, DFlash2 acceptance and concurrent performance must be validated for each release. Published upstream benchmarks below describe stock/Derisked, not Unbound. Keep the endpoint behind trusted network controls and enforce external authorization and least-privilege sandboxing. Model behavior and tool-name filtering are not security boundaries.
 
 ```bash
-bash tests/config-test.sh             # CPU-only configuration regression checks
-DRY_RUN=1 ./start.sh restart         # preview launch
+bash tests/config-test.sh                  # CPU-only config and mocked updater tests
+DRY_RUN=1 ./start.sh restart               # preview
 curl -s http://127.0.0.1:8888/v1/models
 API_URL=http://127.0.0.1:8888 python3 tools/exact.py
 ```
@@ -274,7 +285,10 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `MODEL_VARIANT` | unset | `stock`, `derisked`, `unbound` (V3); explicit selector overrides legacy flags |
+| `MODEL_VARIANT` | unset | `stock`, `derisked`, `unbound` (latest compatible checkpoint); explicit selector overrides legacy flags |
+| `HF_REVISION` | `main` (Unbound) | Hub ref to resolve; optionally specify a tag or commit for rollback |
+| `MODEL_FETCH` | `1` (stock/Unbound) | Unbound: `1` check Hub and sync; `0` use a verified cached snapshot |
+| `UNBOUND_MODEL_ROOT` | `$HOME/models/hf/Inkling-2-Mini-Unbound` | Revision-specific Unbound cache root |
 | `RERISKED` | `0` | legacy fallback: `0` selects stock, `1` selects local Derisked when `MODEL_VARIANT` is unset |
 | `MODEL_DIR` | `$HOME/models/hf/Inkling-2-Mini` | checkpoint folder, mounted read-only at `/models/ink` |
 | `PARALLEL` | `8` | concurrent request slots (each gets a full `CONTEXT` window) |

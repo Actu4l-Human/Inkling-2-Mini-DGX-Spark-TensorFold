@@ -16,7 +16,7 @@ if [[ -f .env ]]; then
 fi
 unset _line _key _value
 
-# Select a pinned checkpoint before resolving the remaining server settings.
+# Select a checkpoint before resolving the remaining server settings.
 source "$(dirname "${BASH_SOURCE[0]}")/model-config.sh"
 SHARD_NAME="model-00001-of-00001.safetensors"
 MTP_NAME="mtp.safetensors"
@@ -24,7 +24,7 @@ MTP_SHA256="${MTP_SHA256:-7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e69
 MODEL_MOUNT=/models/ink
 QUANT_LABEL="ModelOpt NVFP4 experts, MXFP8 layers 20-23, bf16 MTP"
 CKPT_GIB=20
-# Runtime files shared by stock and Unbound V3. README/training assets are not required.
+# Runtime files shared by stock and Unbound. README/training assets are not required.
 MODEL_FILES=(config.json generation_config.json hf_quant_config.json chat_template.jinja processor_config.json
              special_tokens_map.json tokenizer.json tokenizer_config.json tiktoken/tokenizer.model
              model.safetensors.index.json "$MTP_NAME" "$SHARD_NAME")
@@ -176,4 +176,26 @@ prepared_state() {
   local complete=no
   model_files_ready && complete=yes
   echo "model=$MODEL_DIR files=$complete $(weights_stamp)image=$label patches=$(image_hash)"
+}
+
+# Resolve a single upstream revision before invoking preparation. The resolved directory and
+# expected hashes are inherited by prepare.sh; stop.sh never needs the network.
+sync_unbound() {
+  [[ "$MODEL_VARIANT" == unbound ]] || return 0
+  [[ "${UNBOUND_RESOLVED:-0}" != 1 ]] || return 0
+  local mode=${1:-sync} result
+  local -a resolved
+  [[ "$MODEL_FETCH" != 0 ]] || mode=cached
+  result=$(python3 "./scripts/unbound-sync.py" "$mode" "$UNBOUND_MODEL_ROOT" "$HF_REPO" "$HF_REVISION" "$UNBOUND_IMPORT_DIR" "${MODEL_FILES[@]}") ||
+    die "Unbound checkpoint resolution failed; no running server was stopped"
+  mapfile -t resolved <<< "$result"
+  [[ "${#resolved[@]}" == 4 && "${resolved[1]}" =~ ^[0-9a-f]{40}$ && "${resolved[2]}" =~ ^[0-9a-f]{64}$ && "${resolved[3]}" =~ ^[0-9a-f]{64}$ ]] ||
+    die "invalid Unbound resolution result"
+  MODEL_DIR="${resolved[0]}"
+  UNBOUND_RESOLVED_REV="${resolved[1]}"
+  SHARD_SHA256="${resolved[2]}"
+  MTP_SHA256="${resolved[3]}"
+  UNBOUND_RESOLVED=1
+  export MODEL_DIR UNBOUND_MODEL_ROOT UNBOUND_RESOLVED UNBOUND_RESOLVED_REV SHARD_SHA256 MTP_SHA256
+  log "Unbound $HF_REPO@$UNBOUND_RESOLVED_REV: $MODEL_DIR"
 }

@@ -24,12 +24,15 @@ case "$MODEL_VARIANT" in
     ;;
   unbound)
     RERISKED=0
-    MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/Inkling-2-Mini-Unbound-V3}"
-    MODEL_LABEL="${MODEL_LABEL:-Inkling-2-Mini-Unbound-V3}"
-    SHARD_SHA256="${SHARD_SHA256:-88e78b0126722a99dcecf26dd7b6cf242860d415f4f74b651e57b18d6abf3b88}"
+    UNBOUND_MODEL_ROOT="${UNBOUND_MODEL_ROOT:-${MODEL_DIR:-$HOME/models/hf/Inkling-2-Mini-Unbound}}"
+    MODEL_DIR="${MODEL_DIR:-$UNBOUND_MODEL_ROOT}"
+    MODEL_LABEL="${MODEL_LABEL:-Inkling-2-Mini-Unbound}"
+    # Hashes come from the resolved Hub revision, not a fixed release.
+    SHARD_SHA256="${SHARD_SHA256:-}"
     HF_REPO="${HF_REPO:-nokeepai/Inkling-2-Mini-Unbound}"
-    HF_REVISION="${HF_REVISION:-1ea729eb5099dbb1f6da28f72ecbb6c1ef73280a}"
+    HF_REVISION="${HF_REVISION:-main}"
     MODEL_FETCH="${MODEL_FETCH:-1}"
+    UNBOUND_IMPORT_DIR="${UNBOUND_IMPORT_DIR:-$HOME/models/hf/Inkling-2-Mini-Unbound-V3}"
     # The current CLI accepts named efforts; numeric 0.9 is rejected.
     REASONING_EFFORT="${REASONING_EFFORT:-high}"
     TEMPERATURE="${TEMPERATURE:-0.6}"
