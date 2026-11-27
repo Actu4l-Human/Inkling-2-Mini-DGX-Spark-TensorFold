@@ -16,29 +16,22 @@ if [[ -f .env ]]; then
 fi
 unset _line _key _value
 
-# The checkpoint, mounted read-only at /models/ink. Default: upstream thinkingmachines/Inkling-2-Mini at a pinned
-# revision, fetched into MODEL_DIR by scripts/fetch.sh when it is missing. RERISKED=1 (alias DERISKED=1): the local
-# Inkling-2-Mini-Derisked folder (Blackfrost's derivative, never downloaded). SHARD_SHA256 is the target shard's
-# (the hub's LFS SHA-256 upstream, the derivative README's otherwise); both share the byte-identical MTP module.
-RERISKED="${RERISKED:-${DERISKED:-0}}"
-[[ "$RERISKED" =~ ^[01]$ ]] || { echo "RERISKED is 0 or 1, not $RERISKED" >&2; exit 1; }
-if [[ "$RERISKED" == 1 ]]; then
-  MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/Inkling-2-Mini-Derisked}"
-  MODEL_LABEL="${MODEL_LABEL:-Inkling-2-Mini-Derisked}"
-  SHARD_SHA256="${SHARD_SHA256:-b1156b5d53ddabf927a8e3f209eebc5da610d2b90ed8c14a6a945b78080bef21}"
-  MODEL_FETCH=0
-else
-  MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/Inkling-2-Mini}"
-  MODEL_LABEL="${MODEL_LABEL:-Inkling-2-Mini}"
-  SHARD_SHA256="${SHARD_SHA256:-65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1}"
-  MODEL_FETCH="${MODEL_FETCH:-1}"   # scripts/prepare.sh runs scripts/fetch.sh when the folder is incomplete
-fi
+# Select a pinned checkpoint before resolving the remaining server settings.
+source "$(dirname "${BASH_SOURCE[0]}")/model-config.sh"
 SHARD_NAME="model-00001-of-00001.safetensors"
 MTP_NAME="mtp.safetensors"
 MTP_SHA256="${MTP_SHA256:-7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2}"
 MODEL_MOUNT=/models/ink
 QUANT_LABEL="ModelOpt NVFP4 experts, MXFP8 layers 20-23, bf16 MTP"
 CKPT_GIB=20
+# Runtime files shared by stock and Unbound V3. README/training assets are not required.
+MODEL_FILES=(config.json generation_config.json hf_quant_config.json chat_template.jinja processor_config.json
+             special_tokens_map.json tokenizer.json tokenizer_config.json tiktoken/tokenizer.model
+             model.safetensors.index.json "$MTP_NAME" "$SHARD_NAME")
+model_files_ready() {
+  local f
+  for f in "${MODEL_FILES[@]}"; do [[ -s "$MODEL_DIR/$f" ]] || return 1; done
+}
 
 # The engine: TensorFold's Zig engine at Jürgen Schmied's Inkling 2 Mini CUDA head (TensorFold PR #4441, "C4"),
 # plus this recipe's patches/*.patch. The commit is reachable as refs/pull/4441/head on ashhart/TensorFold and as
@@ -103,8 +96,8 @@ VISION="${VISION:-1}"
 VISION_URLS="${VISION_URLS:-0}"
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-}"
 VISION_IMAGE_TOKENS="${VISION_IMAGE_TOKENS:-}"
-# The chat template's reasoning_effort: none, minimal, low, medium, high (its default, 0.9), xhigh, max, or a number in
-# [0, 0.99]. "none" still reasons a little (the model card: minimum effort does not fully disable reasoning).
+# Server CLI effort: low, medium, high, xhigh. The chat template accepts other values per request.
+# Unbound uses high by default; stock/Derisked retain the engine default unless overridden.
 THINKING="${THINKING:-1}"
 REASONING_EFFORT="${REASONING_EFFORT:-}"
 # generation_config.json: do_sample, temperature 1.0; the card names no top_p or top_k.
@@ -131,8 +124,8 @@ export TF_INKLING2_PREFILL_TC="${TF_INKLING2_PREFILL_TC:-1}"
 # TF_INKLING2_ATTN_FP8_TC=0 serves exact BF16-activation prompt attention projections.
 export TF_INKLING2_ATTN_FP8_TC="${TF_INKLING2_ATTN_FP8_TC:-1}"
 # The kit's vLLM serves reasoning in a `reasoning` field (its inkling reasoning parser); TensorFold names it
-# reasoning_content. For Derisked both are sent (TF_REASONING_FIELD: reasoning_content, reasoning or both).
-if [[ "$RERISKED" == 1 ]]; then export TF_REASONING_FIELD="${TF_REASONING_FIELD:-both}"; fi
+# reasoning_content. For Derisked and Unbound both are sent (TF_REASONING_FIELD: reasoning_content, reasoning or both).
+if [[ "$MODEL_VARIANT" != stock ]]; then export TF_REASONING_FIELD="${TF_REASONING_FIELD:-both}"; fi
 
 # One stream's cache at a CONTEXT-token window. Per token: the 8 full visits' K and V (bf16: 8 x 1024 x 2 x 2 = 32,768 bytes;
 # fp8: 8 x 2 x (1024 + 8 scales x 4) = 16,896 bytes); the 40 sliding visits keep fixed 1,536-row rings and 48 visits keep conv
@@ -168,7 +161,8 @@ die()  { printf '%s[%s] ERROR:%s %s\n' "$(_c 2 '1;31')" "$(basename "$0")" "$(_c
 
 # size and mtime of the weight files (and the DFlash2 draft's): a change makes prepare.sh hash them again
 weights_stamp() {
-  local f out=""
+  local f out="variant=$MODEL_VARIANT dir=$MODEL_DIR target=$SHARD_SHA256 mtp=$MTP_SHA256 "
+  [[ "$DFLASH2" == 1 ]] && out+="draft=$DRAFTER_DIR hash=$DRAFTER_SHA256 "
   local -a files=("$MODEL_DIR/$SHARD_NAME" "$MODEL_DIR/$MTP_NAME")
   [[ "$DFLASH2" == 1 ]] && files+=("$DRAFTER_DIR/$DRAFTER_NAME")
   for f in "${files[@]}"; do
@@ -179,5 +173,7 @@ weights_stamp() {
 prepared_state() {
   local label
   label=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || echo missing)
-  echo "model=$MODEL_DIR $(weights_stamp)image=$label patches=$(image_hash)"
+  local complete=no
+  model_files_ready && complete=yes
+  echo "model=$MODEL_DIR files=$complete $(weights_stamp)image=$label patches=$(image_hash)"
 }

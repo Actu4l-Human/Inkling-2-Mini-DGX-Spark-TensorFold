@@ -10,6 +10,6 @@ banner() {
   ██║██║ ╚████║██║  ██╗███████╗██║██║ ╚████║╚██████╔╝
   ╚═╝╚═╝  ╚═══╝╚═╝  ╚═╝╚══════╝╚═╝╚═╝  ╚═══╝ ╚═════╝
 ART
-  printf '%s  2 Mini Derisked · TensorFold · one DGX Spark%s\n' "$d" "$r"
+  printf '%s  %s · TensorFold · one DGX Spark%s\n' "$d" "${MODEL_LABEL:-Inkling-2-Mini}" "$r"
   printf '%s  M I A   A I   L A B%s\n' "$m" "$r"
 }

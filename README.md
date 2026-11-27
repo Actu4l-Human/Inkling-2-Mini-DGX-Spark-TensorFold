@@ -165,6 +165,47 @@ Prefill doesn't depend on the drafter.
 - Docker with the NVIDIA Container Toolkit, and your user in the `docker` group.
 - ~40 GB free under Docker's root for the image, plus ~20 GB for the checkpoint and ~1 GB for the DFlash2 draft model.
 
+## Unbound V3 branch (experimental)
+
+This fork adds first-class support for [nokeepai/Inkling-2-Mini-Unbound](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound), V3 (revision `1ea729eb5099dbb1f6da28f72ecbb6c1ef73280a`). It uses the native ModelOpt NVFP4 checkpoint, not GGUF or an adapter. The original TensorFold engine pin, CUDA patches and DFlash2 pin are unchanged.
+
+```bash
+git clone --branch unbound https://github.com/Actu4l-Human/Inkling-2-Mini-DGX-Spark-TensorFold.git
+cd Inkling-2-Mini-DGX-Spark-TensorFold
+cp -n .env.example .env
+chmod 600 .env
+./start.sh
+```
+
+The example selects Unbound V3 with 8 concurrent slots, 262,144 context tokens per slot, DFlash2, native vision, FP8 KV, high reasoning effort, and local-only listening. Missing runtime files are automatically downloaded at the pinned revision and the target shard, original MTP and DFlash2 SHA-256 checks are retained. No model weights are included in this fork.
+
+| `MODEL_VARIANT` | Checkpoint | Download |
+| --- | --- | --- |
+| `stock` | Original Thinking Machines Inkling-2-Mini | Automatic |
+| `derisked` | Local Blackfrost Inkling-2-Mini-Derisked | Manual |
+| `unbound` | nokeepai Inkling-2-Mini-Unbound V3 | Automatic |
+
+Without an explicit selector the original default remains stock; the legacy `RERISKED=1` / `DERISKED=1` still select Derisked. Explicit `MODEL_VARIANT` wins. To switch without editing the example-derived .env:
+
+```bash
+MODEL_VARIANT=stock ./start.sh restart
+MODEL_VARIANT=derisked ./start.sh restart
+MODEL_VARIANT=unbound ./start.sh restart
+```
+
+When migrating an existing .env, back it up and remove any manually pinned `MODEL_DIR`, `MODEL_LABEL`, `SERVED_NAME`, `HF_REPO`, `HF_REVISION`, `SHARD_SHA256`, `MTP_SHA256` or `MODEL_FETCH` settings unless deliberately overriding the selected variant. Explicit settings always win. The example does not contain credentials. The current compiled CLI accepts only named reasoning efforts (`low`, `medium`, `high`, `xhigh`); use `high` rather than passing numeric `0.9` to the CLI.
+
+For an existing V3 download in the default directory, startup reuses it. For a deliberate prefetch, run `MODEL_VARIANT=unbound ./scripts/fetch.sh`. The normal preparation path validates the checkpoint. Do not bypass integrity or memory checks.
+
+**Validation status:** architecture and all three weight hashes passed on a DGX Spark using V3. Full inference, vision, structured tool calls, speculative-decoding acceptance and eight-stream performance have not yet been validated for V3. Published upstream benchmarks below describe the stock/Derisked builds, not Unbound. Keep the endpoint behind trusted network controls; use external authorization, least-privilege sandboxing and tool policies for agents. A model's behavior and tool-name filtering are not security boundaries. See the model card and applicable upstream model terms before deployment.
+
+```bash
+bash tests/config-test.sh             # CPU-only configuration regression checks
+DRY_RUN=1 ./start.sh restart         # preview launch
+curl -s http://127.0.0.1:8888/v1/models
+API_URL=http://127.0.0.1:8888 python3 tools/exact.py
+```
+
 ## Quick start
 
 ```bash
@@ -233,7 +274,8 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `RERISKED` | `0` | `0`: upstream `Inkling-2-Mini` (auto-fetched); `1`: local `Inkling-2-Mini-Derisked` |
+| `MODEL_VARIANT` | unset | `stock`, `derisked`, `unbound` (V3); explicit selector overrides legacy flags |
+| `RERISKED` | `0` | legacy fallback: `0` selects stock, `1` selects local Derisked when `MODEL_VARIANT` is unset |
 | `MODEL_DIR` | `$HOME/models/hf/Inkling-2-Mini` | checkpoint folder, mounted read-only at `/models/ink` |
 | `PARALLEL` | `8` | concurrent request slots (each gets a full `CONTEXT` window) |
 | `CONTEXT` | `262144` | prompt + reply window a stream (up to `1048576`) |
@@ -244,7 +286,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 | `VISION` | `1` | `1`: Inkling 2 vision tower (`--vision`, ~0.59 GiB, PNG/JPEG/WebP); `0`: text only |
 | `VISION_URLS` | `0` | `1`: also fetch http(s) image URLs (`--vision-urls`); `data:` URLs always work |
 | `VISION_MAX_IMAGES` / `VISION_IMAGE_TOKENS` | unset | images a request (engine default 4, up to 100) and an image's token budget (default 4,096) |
-| `THINKING` / `REASONING_EFFORT` | `1` / unset | thinking toggle and an optional default effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `0`–`0.99`) |
+| `THINKING` / `REASONING_EFFORT` | `1` / unset (`high` for Unbound) | thinking toggle and optional CLI effort (`low`, `medium`, `high`, `xhigh`); chat-template options may differ |
 | `TEMPERATURE` / `TOP_P` / `TOP_K` | `1.0` / `1.0` / `0` | default sampling (a request's own values win) |
 | `MAX_TOKENS` | `32768` | reply budget when a request sets none |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address |
