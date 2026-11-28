@@ -412,6 +412,8 @@ def main():
         print(I.digest(plan))
         return client.PASS
     path=Path(a.output)
+    if a.baseline and Path(a.baseline).resolve()==path.resolve():
+        p.error("--baseline and --output must be different files")
     path.parent.mkdir(parents=True,exist_ok=True)
     with path.with_name(path.name+".lock").open("a") as lock:
         try:

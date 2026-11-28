@@ -47,7 +47,7 @@ def make_jobs(streams, pads, budgets, efforts, tokens, seed, repetition):
                 task = f"The unique asset verification code is {expected}. Return only that code."
         job = {"request":lane,"pad":pad,"seed":task_seed,"effort":effort,
                "thinking_budget":budget,"max_tokens":tokens,"temperature":0.,
-               "draft_requested":True,"prompt":prefix+task,"task_kind":"code" if expected is None else "retrieval"}
+               "draft_requested":True,"prompt":prefix+task,"nonce":nonce,"task_kind":"code" if expected is None else "retrieval"}
         if expected is not None:
             job["expected"] = expected
         jobs.append(job)

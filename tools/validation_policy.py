@@ -42,6 +42,11 @@ def assess_batch(batch,streams,criteria,mode,*,expected_budget=None):
             issues.append(f"request {i}: unexpected finish {r.get('finish')!r}")
         if type(r.get("completion_tokens")) is not int or not 0<r["completion_tokens"]<=r.get("max_tokens",0):
             issues.append(f"request {i}: missing/invalid completion usage")
+        elif type(r.get("reasoning_tokens")) is int and r["reasoning_tokens"]>r["completion_tokens"]:
+            issues.append(f"request {i}: reasoning usage exceeds total completion usage")
+        prompt=r.get("prompt_tokens")
+        if type(prompt) is not int or prompt<=0 or prompt<.9*r.get("pad",0):
+            issues.append(f"request {i}: missing or unexpectedly short prompt usage")
         if r.get("pad",0)>=criteria["cache_min_pad"] and mode in ("cold","warm"):
             ratio=B.cache_ratio(r)
             if ratio is None:
@@ -117,6 +122,8 @@ def assess_mixed(result,config,criteria):
             issues.append("objective mixed retrieval accuracy below threshold or not measured")
         if issues:
             failures.append({"repetition":i,"issues":issues})
-    status="FAIL" if failures else "PASS" if result["cap_reached"]>0 else "UNCHECKED"
+    reached=sum(type(r.get("thinking_budget")) is int and r["thinking_budget"]>0 and
+                r.get("reasoning_tokens")==r["thinking_budget"] for b in batches for r in b["requests"])
+    status="FAIL" if failures else "PASS" if reached>0 else "UNCHECKED"
     return dict(result,status=status,violations=failures,summary=summary(batches),config=config,criteria=criteria,
-                coverage_note=None if result["cap_reached"] else "No mixed request reached its cap; enforcement boundary not exercised.")
+                cap_reached=reached,coverage_note=None if reached else "No mixed request reached its cap; enforcement boundary not exercised.")

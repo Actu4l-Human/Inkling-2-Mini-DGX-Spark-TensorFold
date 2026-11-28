@@ -25,6 +25,13 @@ import validation_policy as P
 import validation_identity as I
 
 class ToolingTest(unittest.TestCase):
+    def setUp(self):
+        # An exported production validation profile must not alter fixtures.
+        clean={k:v for k,v in os.environ.items() if not k.startswith("VALIDATION_") and k!="CODECHECK_IMAGE"}
+        env=patch.dict(os.environ,clean,clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_syntax(self):
         for path in list((ROOT/"tools").glob("*.py"))+list((ROOT/"scripts").glob("*.py")):
             ast.parse(path.read_text(),filename=str(path))
@@ -152,7 +159,7 @@ class ToolingTest(unittest.TestCase):
         for j in scored:
             self.assertIn(j["expected"],j["prompt"])
         rows=[self.row(**{k:v for k,v in j.items() if k!="prompt"},reasoning_tokens=j["thinking_budget"],
-                       correct=True) for j in jobs]
+                       completion_tokens=j["thinking_budget"]+100,correct=True) for j in jobs]
         c=validate.criteria(validate.make_plan(self.args())[0]["options"])
         config={"streams":8,"pads":[0,20,40,60],"budgets":[128,512,1024,2048],"tokens":8192,"reps":1}
         result={"runs":[B.summarize(rows,1)],"cap_reached":8}
