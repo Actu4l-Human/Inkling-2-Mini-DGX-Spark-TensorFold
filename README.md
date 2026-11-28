@@ -14,7 +14,7 @@
 Serve **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** on a single **NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB
 unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages-format endpoint). It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine
 (`tensorfold-native`, Jürgen Schmied's Inkling 2 Mini CUDA engine at [PR #4441](https://github.com/ashhart/TensorFold/pull/4441), commit
-`dc2ca8a1`) plus `patches/0001`–`0030` in NVIDIA's PyTorch container. It has native CUDA vision (`inkling2_vision`: PNG, JPEG, WebP) and
+`dc2ca8a1`) plus `patches/0001`–`0040` in NVIDIA's PyTorch container. It has native CUDA vision (`inkling2_vision`: PNG, JPEG, WebP) and
 structured output and tool calling (`libtfgrammar.so`).
 
 - **Model:** a looped mixture of experts.
@@ -49,7 +49,7 @@ structured output and tool calling (`libtfgrammar.so`).
 
 ## Performance
 
-### sparkDash (DFlash2, patches `0001`–`0030`)
+### sparkDash (DFlash2, patches `0001`–`0040`)
 
 Measured with [sparkDash](https://github.com/MiaAI-Lab/sparkDash/) on one **NVIDIA DGX Spark** (GB10, `sm_121`). Settings:
 `Inkling-2-Mini-Derisked`, `CONTEXT=262144`, `PARALLEL=8`, `KV_DTYPE=fp8`, `DRAFTS=1` (`DRAFTER=dflash2`), `TF_INKLING2_ATTN_FP8=1`,
@@ -165,12 +165,12 @@ Prefill doesn't depend on the drafter.
 - Docker with the NVIDIA Container Toolkit, and your user in the `docker` group.
 - ~40 GB free under Docker's root for the image, plus ~20 GB for the checkpoint and ~1 GB for the DFlash2 draft model.
 
-## Unbound branch (experimental)
+## Unbound-next branch (experimental)
 
-This fork follows [nokeepai/Inkling-2-Mini-Unbound](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)'s current `main` revision rather than hard-coding a release. It expects the native single-shard ModelOpt NVFP4 checkpoint, not GGUF or an adapter. TensorFold, CUDA patches and DFlash2 remain independently pinned.
+This fork follows [nokeepai/Inkling-2-Mini-Unbound](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)'s current `main` revision rather than hard-coding a release. It expects the native single-shard ModelOpt NVFP4 checkpoint, not GGUF or an adapter. TensorFold and DFlash2 remain independently pinned. This branch adds upstream [PR #2](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/2), head `b884a25437a652f087acc29428ed1550f0fd394c`, to patches 0001–0030. The upstream PR is experimental; its reported GPU tests used the official checkpoint, not Unbound.
 
 ```bash
-git clone --branch unbound https://github.com/Actu4l-Human/Inkling-2-Mini-DGX-Spark-TensorFold.git
+git clone --branch unbound-next https://github.com/Actu4l-Human/Inkling-2-Mini-DGX-Spark-TensorFold.git
 cd Inkling-2-Mini-DGX-Spark-TensorFold
 cp -n .env.example .env
 chmod 600 .env
@@ -184,6 +184,50 @@ The example selects Unbound with 8 concurrent slots, 262,144 context tokens per 
 | `stock` | Original Thinking Machines Inkling-2-Mini | Automatic, original pin |
 | `derisked` | Local Blackfrost Inkling-2-Mini-Derisked | Manual |
 | `unbound` | nokeepai Inkling-2-Mini-Unbound | Automatic, latest Hub main by default |
+
+### PR #2 experimental inference profiles
+
+The original example (`.env.example`) keeps DFlash2 and FP8 KV as its default. The new `.env.hybrid.example` opts into hybrid drafting and shared BF16 KV. Back up your existing .env before replacing it, and retain any site-specific port or bind address.
+
+```bash
+cp -p .env ".env.bak.$(date +%Y%m%d-%H%M%S)"
+cp .env.hybrid.example .env
+chmod 600 .env
+bash tests/config-test.sh
+DRY_RUN=1 ./start.sh restart
+./start.sh restart
+```
+
+Or use the optional settings for a single launch, without replacing your current .env:
+
+```bash
+KV_DTYPE=bf16 SHARED_KV=1 DRAFTER=hybrid PROMPT_CACHE_GIB=20 ./start.sh restart
+```
+
+| Patch | Feature |
+| --- | --- |
+| 0031 | Host test fixture repair |
+| 0032 | Per-depth speculative offered/accepted counts and Prometheus metrics |
+| 0033 | Chat/completions logprobs and top_logprobs on request |
+| 0034 | DSpark decode kernels |
+| 0035 | Optional short-prompt scheduling knobs |
+| 0036 | DSpark warm resume and released-context stash |
+| 0037 | Shared BF16 KV paging and page-sharing prompt cache |
+| 0038 | Paged DSpark global ring |
+| 0039 | DFlash2 warm ring reuse |
+| 0040 | Hybrid DFlash2/DSpark routing |
+
+`SHARED_KV=1` requires `KV_DTYPE=bf16`. Eight 256K logical windows are overcommitted: requests may wait for pages under memory pressure. Hybrid defaults to DFlash2 below 2,048 prompt tokens, DSpark at or above; cache-aware follow-up routing can preserve DFlash2 below 4,096. Warm drafting is enabled by default. Both drafters load; hybrid uses additional memory and may be slower on some workloads. `PROMPT_CACHE_GIB` maps to `--prompt-cache-gib` (unset: engine default). The profile keeps lossy FP8 attention/prefill optimizations enabled; for the PR's exact-compute mode, set `TF_INKLING2_ATTN_FP8=0 TF_INKLING2_PREFILL_TC=0 TF_INKLING2_ATTN_FP8_TC=0` with BF16 KV.
+
+This branch uses its own default image tag `tensorfold-inkling2-next:${TF_TAG}` to avoid replacing the stable branch's image. The checkpoint cache is shared, and the original container name remains unchanged, so use one branch at a time per Spark unless explicitly configuring separate names, ports and state directories. Switching back to `unbound` may rebuild/check the stable image and will require the non-hybrid FP8 configuration.
+
+For initial A/B tests, use the unchanged DFlash2/FP8 profile on both branches, then test hybrid and shared KV separately. Compare task success, wall-clock time, speculative acceptance, TTFT, tool calls and memory pressure. The PR reports default decode parity with 0001–0030, not a universal speedup. The added engine patches were authored and tested upstream; this fork integration has not been built or validated on a Spark yet.
+
+```bash
+curl -s http://127.0.0.1:8888/metrics | grep -E 'spec_decode_num_(offered|accepted)_tokens_per_pos_total'
+API_URL=http://127.0.0.1:8888 python3 tools/exact.py
+API_URL=http://127.0.0.1:8888 python3 tools/prompt_reuse.py 12000 3 --other
+```
 
 ### Updates and rollback
 
@@ -295,7 +339,12 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 | `CONTEXT` | `262144` | prompt + reply window a stream (up to `1048576`) |
 | `KV_DTYPE` | `fp8` | target KV cache: `fp8` or `bf16` (exact) |
 | `DRAFTS` | `1` | `1`: draft with `DRAFTER`; `0`: `--no-drafts` |
-| `DRAFTER` | `dflash2` | `dflash2`: the DFlash2 draft model (`--drafter /models/draft`); `dspark`: the checkpoint's DSpark head (`--drafter /models/ink`) |
+| `DRAFTER` | `dflash2` | `dflash2`: the DFlash2 draft model (`--drafter /models/draft`); `dspark`: the checkpoint's DSpark head (`--drafter /models/ink`); `hybrid`: DFlash2 below 2,048 prompt tokens, DSpark from there (`0040`) |
+| `PROMPT_CACHE_GIB` | unset | Explicit prompt-cache size in GiB; unset uses engine auto sizing |
+| `SHARED_KV` | `0` | `1` (with `KV_DTYPE=bf16`): caches on pages leased per request (`0037`, and DSpark's global ring with `0038`), so `PARALLEL` × `CONTEXT` may exceed memory; pass `--prompt-cache-gib` |
+| `0035` | Opt-in prompt scheduling: `TENSORFOLD_PREFILL_SHORT_ROWS` (the short-prompt threshold, default 512 rows) and `TENSORFOLD_PREFILL_SHORT_BURST` (short prompts a visit) |
+| `0036` | DSpark keeps a released stream's context, and stashes released contexts (`TF_INKLING2_DRAFT_STASH_MIB`, default 512), so a prompt resumed from the prompt cache drafts warm (`TF_INKLING2_DRAFT_KEEP=0` for the old path, `TF_INKLING2_RESUME_TRACE=1` logs each resume) |
+| `0040` | Optional combined drafter (`DRAFTER=hybrid`, i.e. `TF_INKLING2_DSPARK_DIR` with a DFlash2 `--drafter`): DFlash2 for prompts below `TF_INKLING2_DFLASH2_MAX_PROMPT` (2,048) tokens, DSpark from there; a resumed prompt follows the drafter that holds its context; DFlash2's chances apply only to a step whose one stream drafts with DFlash2 (lanes `Facts.chances_lone`); no prompt trim (`0020`), as DSpark reads every prompt row |
 | `DRAFTER_DIR` | `$HOME/models/hf/Inkling-2-Mini-DFlash2` | DFlash2 folder (auto-fetched), mounted read-only at `/models/draft` |
 | `VISION` | `1` | `1`: Inkling 2 vision tower (`--vision`, ~0.59 GiB, PNG/JPEG/WebP); `0`: text only |
 | `VISION_URLS` | `0` | `1`: also fetch http(s) image URLs (`--vision-urls`); `data:` URLs always work |
@@ -326,7 +375,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 - **Exact serial reference:** `"draft": false` on any request turns drafting off. Drafted replies match `"draft": false` token for token.
 - **Admission:** when all `PARALLEL` slots are full, new requests are rejected rather than queued.
 
-## Patches (`patches/0001`–`0030`)
+## Patches (`patches/0001`–`0040`)
 
 Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 
@@ -343,6 +392,16 @@ Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 | `0018` | DFlash2 drafter (`mini_dflash.zig`, `inkling2/dflash.cu`): `--drafter` on a DFlash2 folder loads it in place of DSpark. Committed taps go through `fc` and the hidden norm into 5 layers' 2,048-position K/V rings; one pass embeds the pending token and 7 masks and runs the two-tap dynamic convs, non-causal block attention and SwiGLU (layers as FP8 copies); an NVFP4 copy of the target head gives each row's top 16, and a GPU candidate selector walks the path (keyed draws for sampled requests). A stream alone gives the round planner each draft's chance, the selector's probability calibrated by what landed. After TensorFold's GLM-5.3-Flash CUDA DFlash2 and [tonyd2wild](https://github.com/tonyd2wild)'s [Inkling DFlash2 patch](https://github.com/tonyd2wild/Inkling-2-Mini-NVFP4-DGX-Spark) |
 | `0019`–`0028` | Decode and prefill speedups: calibrated 64-row `shared_costs` and DFlash2 `hold_costs`; skip expired DFlash2 prompt ingest and unread last-visit prompt rows; batched DFlash2 ingest, FP8 `fc`/`kv`, graphed holds, shared ring attention and two-pass radix top-16 selector; fused activation quantization in TC MoE up epilogue; opt-in FP8 tensor-core prompt attention projections (`TF_INKLING2_ATTN_FP8_TC=1`); async raw fp8 K/V prompt attention staging with native `e4m3x2` dequant and trimmed global `grid.z`; native `e2m1x2`/`e4m3x2` decode expert unpacking; 128×128 exact FP8 prompt projections; fused decode K/V 4-tap conv + prep |
 | `0029`–`0030` | Prefill fusions and wider chunks (after [plotarmordev](https://github.com/plotarmordev)'s PR #6 and PR #7): fuse prompt loop `gate_prep` into `tf_ink2_loop_gate_down_rows`, direct 4/6-plane consumer stores from `tf_ck8_128_row_split` (eliminating `m.s.fused` staging and `tf_ink2_split_cols`), and 8,192-row prompt chunks |
+| `0031` | Test fix: `kernels_test.zig` builds the `Kernels` fixture with the fields `0005`, `0011`, `0024` and `0028` added, so `zig build test-inkling2-cuda-host` compiles again |
+| `0032` | Per-depth draft counters: each reply's `speculative.offered_by_depth` / `accepted_by_depth` and `/metrics` `tensorfold:spec_decode_num_{offered,accepted}_tokens_per_pos_total{position}` |
+| `0033` | OpenAI `logprobs` / `top_logprobs` on `/v1/completions` and chat: the first token's row and every verify row from the forward's FP32 logits (the lazy head is skipped for a logprob round), with `--drafter` too |
+| `0034` | DSpark decode kernels, exact: attention keys in up to 32 chunks a call, the vocabulary step finishing each stream on its own lane, a warp a query row |
+| `0035` | Opt-in prompt scheduling: `TENSORFOLD_PREFILL_SHORT_ROWS` (the short-prompt threshold, default 512 rows) and `TENSORFOLD_PREFILL_SHORT_BURST` (short prompts a visit) |
+| `0036` | DSpark keeps a released stream's context, and stashes released contexts (`TF_INKLING2_DRAFT_STASH_MIB`, default 512), so a prompt resumed from the prompt cache drafts warm (`TF_INKLING2_DRAFT_KEEP=0` for the old path, `TF_INKLING2_RESUME_TRACE=1` logs each resume) |
+| `0037` | Shared KV (`TF_INKLING2_SHARED_KV=1`, bf16 KV): the 8 whole-cache visits on 2 MiB VMM pages leased per request from one ledger with the prompt cache, a read-only zero page under unwritten rows, snapshots sharing whole pages; 8 × 262,144 bf16 windows with a 20 GiB prompt cache |
+| `0038` | With shared KV, DSpark's global ring on leased pages too (`TF_INKLING2_DRAFT_PAGES=1`), mapped a lease quantum at a time; one drafter stash arena (`mini_stash.zig`) |
+| `0039` | DFlash2 keeps a released stream's ring: a prompt resumed from the prompt cache whose new rows do not fill the 2,048-row window attends its kept context instead of drafting cold (`TF_INKLING2_DRAFT_KEEP=0` for the old path) |
+| `0040` | Optional combined drafter (`DRAFTER=hybrid`, i.e. `TF_INKLING2_DSPARK_DIR` with a DFlash2 `--drafter`): DFlash2 for prompts below `TF_INKLING2_DFLASH2_MAX_PROMPT` (2,048) tokens, DSpark from there; a resumed prompt follows the drafter that holds its context; DFlash2's chances apply only to a step whose one stream drafts with DFlash2 (lanes `Facts.chances_lone`); no prompt trim (`0020`), as DSpark reads every prompt row |
 
 ## Tools
 
@@ -362,7 +421,7 @@ Applied in order onto TensorFold `dc2ca8a1` (PR #4441) by `scripts/prepare.sh`:
 start.sh      set up (first run) and start the server
 stop.sh       stop it
 scripts/      config.sh, prepare.sh, fetch.sh, banner.sh
-patches/      0001–0030 applied onto TensorFold at TF_REF
+patches/      0001–0040 applied onto TensorFold at TF_REF
 tools/        verification scripts
 CREDITS.md    upstream credits
 NOTICE        third-party notices

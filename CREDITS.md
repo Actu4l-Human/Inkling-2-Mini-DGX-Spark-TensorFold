@@ -59,3 +59,5 @@ License, Version 2.0 ([`LICENSE`](LICENSE)). The image `scripts/prepare.sh` buil
 - **MiaAI-Lab** (Mia's AI Lab): this repository's scripts, after its
   [Qwen3.8 Flash Next recipe](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold), whose `start.sh`, `prepare.sh` and
   `tools/` it adapts.
+
+- **[jmpijll](https://github.com/jmpijll)**: patches `0031`–`0040` and hybrid/shared-KV launcher changes from [MiaAI-Lab PR #2](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/2), head `b884a25437a652f087acc29428ed1550f0fd394c` (Apache-2.0). Patch files imported verbatim into the experimental `unbound-next` branch.

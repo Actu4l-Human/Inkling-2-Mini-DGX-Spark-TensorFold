@@ -4,6 +4,7 @@ scripts/local.sh
 .env
 .env.*
 !.env.example
+!.env.hybrid.example
 AGENTS.md
 # notes and scratch
 HANDOFF*.md

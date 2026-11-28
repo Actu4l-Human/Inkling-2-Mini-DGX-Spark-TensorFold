@@ -44,3 +44,36 @@ check 'unbound|Inkling-2-Mini-Unbound|1|high|0.6|both'
 check 'stock|Inkling-2-Mini|1|high|0.6|both' MODEL_VARIANT=stock
 echo 'PASS: syntax, model selection, legacy aliases, env precedence, latest ref and manifest'
 python3 "$root/tests/unbound-sync-test.py"
+
+# PR #2 configuration regression: mode wiring and memory estimator.
+rm -f "$tmp/.env"
+env -i PATH="$PATH" HOME="$tmp/home" MODEL_VARIANT=unbound bash -eu -c '
+  source "$1"
+  [[ "$DRAFTER" == dflash2 && "$DFLASH2" == 1 && "$DSPARK" == 0 ]]
+  [[ "$SHARED_KV" == 0 && "$KV_DTYPE" == fp8 ]]
+  [[ "$IMAGE" == tensorfold-inkling2-next:* ]]
+  [[ "$(mem_need_gib)" == 80 ]]
+' _ "$cfg"
+env -i PATH="$PATH" HOME="$tmp/home" MODEL_VARIANT=unbound DRAFTER=hybrid KV_DTYPE=bf16 SHARED_KV=1 PROMPT_CACHE_GIB=20 bash -eu -c '
+  source "$1"
+  [[ "$DFLASH2" == 1 && "$DSPARK" == 1 && "$WEIGHTS_GIB" == 29 ]]
+  [[ "$TF_INKLING2_DSPARK_DIR" == "$MODEL_MOUNT" ]]
+  [[ "$TF_INKLING2_SHARED_KV" == 1 && "$TF_INKLING2_DRAFT_PAGES" == 1 ]]
+  [[ "$TF_INKLING2_LONE_COSTS" == 1 && "$TF_INKLING2_SHARED_COSTS" == 0 ]]
+  [[ "$PROMPT_CACHE_GIB" == 20 ]]
+  [[ "$(mem_need_gib)" == $((WEIGHTS_GIB + $(kv_gib "$CONTEXT") + 4 + MEM_FLOOR_GIB)) ]]
+' _ "$cfg"
+env -i PATH="$PATH" HOME="$tmp/home" DRAFTER=hybrid DRAFTS=0 bash -eu -c '
+  source "$1"
+  [[ "$DFLASH2" == 0 && "$DSPARK" == 0 && "$(drafts_label)" == off ]]
+' _ "$cfg"
+if env -i PATH="$PATH" HOME="$tmp/home" KV_DTYPE=fp8 SHARED_KV=1 bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
+  echo 'shared FP8 KV incorrectly accepted' >&2; exit 1
+fi
+cp "$root/.env.hybrid.example" .env
+env -i PATH="$PATH" HOME="$tmp/home" bash -eu -c '
+  source "$1"
+  [[ "$MODEL_VARIANT" == unbound && "$DRAFTER" == hybrid && "$KV_DTYPE" == bf16 && "$SHARED_KV" == 1 ]]
+  [[ "$PROMPT_CACHE_GIB" == 20 && "$VISION" == 1 && "$MEM_CHECK" == 1 ]]
+' _ "$cfg"
+echo 'PASS: PR #2 profiles, hybrid wiring, paging validation and memory estimation'
