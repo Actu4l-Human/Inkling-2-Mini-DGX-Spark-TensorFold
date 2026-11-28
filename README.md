@@ -240,6 +240,8 @@ git fetch origin
 git switch unbound-next
 git pull --ff-only
 bash tests/config-test.sh
+bash scripts/test-engine.sh                   # applies all 41 patches to the pinned source
+# bash scripts/test-engine.sh --host-tests    # also runs Zig host tests (requires pinned Zig)
 MODEL_FETCH=0 REASONING_EFFORT=0.2 THINKING_BUDGET=0 VALIDATE_ON_START=0 ./start.sh restart
 # Verify the budget behavior with the new engine (short and padded DSpark paths in the suite).
 API_URL=http://127.0.0.1:8888 python3 tools/agent_checks.py budget
@@ -270,7 +272,7 @@ python3 tools/validate.py --profile quick --output validation/quick.json
 python3 tools/validate.py --profile full --baseline validation/quick.json --output validation/full.json
 ```
 
-The environment examples opt into `VALIDATE_ON_START=quick` (the launcher default for an existing .env is 0). Set to `quick` or `full` to generate a report after readiness for each revision, image and effective serving configuration under `$STATE_DIR/validation/`. A previous PASS for that fingerprint is reused; FAIL/UNCHECKED/PARTIAL is not. Full runs include the sandboxed code tests and can be lengthy; prepare the local image first. Use `VALIDATE_ON_START=0` to skip automated checks. With `VALIDATION_REQUIRED=1`, a nonpassing report makes startup return nonzero but leaves the server running for diagnosis. Reports do **not** automatically promote or roll back a checkpoint; choose the last known revision with `HF_REVISION=<sha>` and restart. Manual validation requires explicit revision/patch/image flags to bind its report to provenance, otherwise these fields are marked unverified-local. Use `API_KEY` if the server is authenticated. Reports stay local; no telemetry is sent outside the configured inference endpoint.
+The environment examples opt into `VALIDATE_ON_START=quick` (the launcher default for an existing .env is 0). Set to `quick` or `full` to generate a report after readiness for each revision, image, validation-tool hash and effective serving configuration under `$STATE_DIR/validation/`. A previous PASS for that fingerprint is reused; FAIL/UNCHECKED/PARTIAL is not. Full runs include the sandboxed code tests and can be lengthy; prepare the local image first. Use `VALIDATE_ON_START=0` to skip automated checks. With `VALIDATION_REQUIRED=1`, a nonpassing report makes startup return nonzero but leaves the server running for diagnosis. Reports do **not** automatically promote or roll back a checkpoint; choose the last known revision with `HF_REVISION=<sha>` and restart. Manual validation requires explicit revision/patch/image/tool hash flags to bind its report to provenance, otherwise these fields are marked unverified-local. Use `API_KEY` if the server is authenticated. Reports stay local; no telemetry is sent outside the configured inference endpoint.
 
 
 ### Updates and rollback

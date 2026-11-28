@@ -29,8 +29,8 @@ def check_budget(pad=0, cap=128):
         prompt=" ".join(client.filler_units(client.sentence,pad,53,cpt))+"\n\n"+prompt
     msg=[{"role":"user","content":prompt}]
     # Uncapped baseline shows whether this case actually needs the selected cap.
-    baseline=client.chat(msg,max_tokens=8192,thinking=True,reasoning_effort="high",
-                         thinking_budget=0,temperature=.6,seed=1234,draft=True)
+    baseline=client.chat(msg,max_tokens=4096,thinking=True,reasoning_effort="high",
+                         thinking_budget=0,temperature=0.,seed=1234,draft=True)
     rows=[]
     for draft,stream in ((True,False),(False,False),(True,True)):
         r=client.chat(msg,max_tokens=4096,thinking=True,reasoning_effort="high",
@@ -46,9 +46,11 @@ def check_budget(pad=0, cap=128):
     mismatch=all(hashes) and len(set(hashes))!=1
     draft_mismatch=any(r["draft_reported"] is not None and r["draft_reported"]!=r["draft_requested"] for r in rows)
     exercised=(before["reasoning_tokens"] or 0)>cap and any(r["reasoning_tokens"]==cap for r in rows)
-    status="FAIL" if failed or mismatch or draft_mismatch else "PASS" if exercised and all(hashes) else "UNCHECKED"
+    draft_verified=all(r["draft_reported"]==r["draft_requested"] for r in rows)
+    status="FAIL" if failed or mismatch or draft_mismatch else "PASS" if exercised and all(hashes) and draft_verified else "UNCHECKED"
     return {"status":status,"pad":pad,"cap":cap,"uncapped":before,"runs":rows,
-            "forced_path_observed":exercised,"token_hash_mismatch":bool(mismatch),"draft_mode_mismatch":draft_mismatch}
+            "forced_path_observed":exercised,"token_hash_mismatch":bool(mismatch),"draft_mode_mismatch":draft_mismatch,
+            "draft_modes_verified":draft_verified}
 
 def png_halves(width=128,height=128):
     def chunk(kind,data):
@@ -72,40 +74,40 @@ def check_vision():
         rows.append(row)
     return {"status":"PASS" if all(r["correct"] for r in rows) else "FAIL","runs":rows}
 
-def check_structure():
+def check_structure(cap=64):
     schema={"type":"object","properties":{"status":{"type":"string","enum":["ok"]},"count":{"type":"integer","enum":[3]}},
             "required":["status","count"],"additionalProperties":False}
     fmt={"type":"json_schema","json_schema":{"name":"regression","strict":True,"schema":schema}}
     r=client.chat([{"role":"user","content":"Return a JSON object with status ok and count 3."}],
-                  max_tokens=1024,thinking=True,reasoning_effort="high",thinking_budget=64,
+                  max_tokens=1024,thinking=True,reasoning_effort="high" if cap else "low",thinking_budget=cap,
                   response_format=fmt,temperature=0.,seed=1234)
     try:
         correct=json.loads(r.content)=={"status":"ok","count":3}
     except ValueError:
         correct=False
     row=B.stats(r)
-    within=row["reasoning_tokens"] is not None and row["reasoning_tokens"]<=64
-    return {"status":"PASS" if correct and within else "FAIL","correct":correct,"within_budget":within,
+    within=cap==0 or (row["reasoning_tokens"] is not None and row["reasoning_tokens"]<=cap)
+    return {"status":"PASS" if correct and within and r.finish_reason=="stop" else "FAIL","correct":correct,"within_budget":within,
             "answer":r.content[:200],"usage":row}
 
-def check_tool():
+def check_tool(cap=64):
     tool={"type":"function","function":{"name":"lookup_asset","description":"Look up the synthetic asset ID. No real tool is executed.",
           "strict":True,"parameters":{"type":"object","properties":{"asset_id":{"type":"string","enum":["lab-123"]}},
           "required":["asset_id"],"additionalProperties":False}}}
     messages=[{"role":"user","content":"Use lookup_asset to look up asset lab-123."}]
     rows=[]
     for stream in (False,True):
-        r=client.chat(messages,max_tokens=1024,thinking=True,reasoning_effort="high",thinking_budget=64,
+        r=client.chat(messages,max_tokens=1024,thinking=True,reasoning_effort="high" if cap else "low",thinking_budget=cap,
                       temperature=0.,seed=1234,tools=[tool],tool_choice={"type":"function","function":{"name":"lookup_asset"}},
                       parallel_tool_calls=False,stream=stream)
         ok=False
         try:
-            ok=(len(r.tool_calls)==1 and r.tool_calls[0]["name"]=="lookup_asset"
+            ok=(r.finish_reason=="tool_calls" and len(r.tool_calls)==1 and r.tool_calls[0]["name"]=="lookup_asset"
                 and json.loads(r.tool_calls[0]["arguments"])=={"asset_id":"lab-123"})
         except (ValueError,KeyError,TypeError):
             pass
         row=B.stats(r)
-        row.update({"correct":ok,"stream":stream,"within_budget":row["reasoning_tokens"] is not None and row["reasoning_tokens"]<=64})
+        row.update({"correct":ok,"stream":stream,"within_budget":cap==0 or (row["reasoning_tokens"] is not None and row["reasoning_tokens"]<=cap)})
         rows.append(row)
         if not stream and ok:
             # Supply a harmless synthetic tool response, not an actual tool invocation.

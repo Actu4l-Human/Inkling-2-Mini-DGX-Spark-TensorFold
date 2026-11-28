@@ -113,6 +113,8 @@ def sandbox(code,name,args,image,timeout=20):
                 pass
 
 def run(efforts=(.2,.4),seeds=(1234,),image="python:3.12-alpine"):
+    if not image or image.startswith("-"):
+        return {"status":"UNCHECKED","why":"invalid local sandbox image reference"}
     try:
         local=subprocess.run(["docker","image","inspect",image],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
     except (OSError,subprocess.TimeoutExpired):
@@ -131,7 +133,8 @@ def run(efforts=(.2,.4),seeds=(1234,),image="python:3.12-alpine"):
                     code=extract_code(r.content)
                     actual=sandbox(code,task["name"],[case[0] for case in task["cases"]],image)
                     expected=[case[1] for case in task["cases"]]
-                    row["correct"]=actual.get("status")=="PASS" and actual.get("results")==expected
+                    row["correct"]=(actual.get("status")=="PASS" and
+                                    json.dumps(actual.get("results"),sort_keys=True)==json.dumps(expected,sort_keys=True))
                     row["sandbox"]=actual
                 except ValueError as exc:
                     row.update({"correct":False,"why":str(exc)})

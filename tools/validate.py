@@ -34,6 +34,11 @@ def retrieval(size):
     row=needle.run_case(size)
     return {"status":"PASS" if row["found"] else "FAIL","result":row}
 
+def throughput():
+    matrix=B.run_matrix([1,2,4,8],[0,12000],2,4096,.2,0,1234)
+    visible=all(all(n==row["streams"] for n in row["visible_answers"]) for row in matrix)
+    return {"status":"PASS" if visible else "FAIL","matrix":matrix,"all_visible":visible}
+
 def health():
     h=client.get_json("/health")
     m=client.get_json("/v1/models")
@@ -65,6 +70,7 @@ def main():
     p.add_argument("--revision",default="unverified-local")
     p.add_argument("--patch-hash",default="unverified-local")
     p.add_argument("--image-id",default="unverified-local")
+    p.add_argument("--tool-hash",default="unverified-local")
     p.add_argument("--baseline")
     p.add_argument("--skip-vision",action="store_true")
     p.add_argument("--skip-code",action="store_true")
@@ -73,7 +79,8 @@ def main():
     a=p.parse_args()
     report={"schema_version":1,"timestamp":datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "profile":a.profile,"revision":a.revision,"patch_hash":a.patch_hash,"image_id":a.image_id,
-            "checks":{}}
+            "tool_hash":a.tool_hash,"checks":{},"status":"IN_PROGRESS"}
+    B.atomic_json(a.output,report)
     def run(name,fn,skip=False):
         if skip:
             report["checks"][name]={"status":"SKIP","why":"explicit operator skip"}
@@ -82,8 +89,8 @@ def main():
         start=time.monotonic()
         try:
             row=fn()
-        except (client.ApiError,OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
-            row={"status":"ERROR","why":str(exc)[:1000]}
+        except Exception as exc:
+            row={"status":"ERROR","why":(type(exc).__name__+": "+str(exc))[:1000]}
         row["wall_s"]=time.monotonic()-start
         report["checks"][name]=row
         print(name+": "+row["status"],flush=True)
@@ -100,12 +107,12 @@ def main():
         run("budget_short",lambda:A.check_budget(0),a.skip_budget)
         run("budget_long",lambda:A.check_budget(3000),a.skip_budget)
         run("vision",A.check_vision,a.skip_vision)
-        run("strict_json",A.check_structure,a.skip_budget)
-        run("tool_calls",A.check_tool,a.skip_budget)
+        run("strict_json",lambda:A.check_structure(0 if a.skip_budget else 64))
+        run("tool_calls",lambda:A.check_tool(0 if a.skip_budget else 64))
         if a.profile=="full":
             run("exact_dspark_24k",lambda:subprocess_check("exact.py",["--pad","24k","--max-tokens","512"]))
             run("needle_200k",lambda:retrieval(200000))
-            run("agent_throughput",lambda:{"status":"PASS","matrix":B.run_matrix([1,2,4,8],[0,12000],2,4096,.2,0,1234)})
+            run("agent_throughput",throughput)
             run("reasoning_sweep",lambda:reasoning_sweep.run((.2,.4,.54,.6),(1234,4321,2026)))
             run("code_correctness",lambda:codecheck.run((.2,.4),(1234,4321),a.code_image),a.skip_code)
     report["status"]=overall(report["checks"])

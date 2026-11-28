@@ -341,8 +341,10 @@ if [[ "$VALIDATE_ON_START" != 0 ]]; then
   revision="${UNBOUND_RESOLVED_REV:-${HF_REVISION:-local}}"
   patchhash="$(image_hash)"
   imageid="$(docker image inspect -f '{{.Id}}' "$IMAGE")"
-  # Hash effective settings without logging credentials. Never include the API key.
-  profilehash="$(printf '%s\0' "$revision" "$patchhash" "$imageid" "$VALIDATE_ON_START" "$KV_DTYPE" "$DRAFTER" "$SHARED_KV" "${SERVE_ARGS[@]}" "${USER_ARGS[@]}" "${ENV_ARGS[@]}" | sha256sum | cut -c1-16)"
+  # Include validation code and checkpoint identity so an old report cannot certify a changed suite.
+  toolhash="$(find tools -maxdepth 1 -name '*.py' -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)"
+  # Hash effective settings without logging credentials. TENSORFOLD_API_KEY is excluded from ENV_ARGS.
+  profilehash="$(printf '%s\0' "$revision" "$patchhash" "$imageid" "$toolhash" "$(weights_stamp)" "$VALIDATE_ON_START" "$KV_DTYPE" "$DRAFTER" "$SHARED_KV" "${SERVE_ARGS[@]}" "${USER_ARGS[@]}" "${ENV_ARGS[@]}" | sha256sum | cut -c1-16)"
   report="$STATE_DIR/validation/$profilehash.json"
   mkdir -p "$STATE_DIR/validation"
   if [[ -f "$report" ]] && python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("status") != "PASS")' "$report"; then
@@ -352,7 +354,7 @@ if [[ "$VALIDATE_ON_START" != 0 ]]; then
     validation_args=(); [[ "$VISION" == 1 ]] || validation_args+=(--skip-vision)
     if API_URL="$URL" API_KEY="${API_KEY:-${TENSORFOLD_API_KEY:-}}" python3 tools/validate.py \
         --profile "$VALIDATE_ON_START" --revision "$revision" --patch-hash "$patchhash" \
-        --image-id "$imageid" --output "$report" "${validation_args[@]}"; then
+        --image-id "$imageid" --tool-hash "$toolhash" --output "$report" "${validation_args[@]}"; then
       log "Validation PASS: $report"
     else
       warn "validation did not pass; see $report. Server remains running; model snapshot is not automatically rolled back."
