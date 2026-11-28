@@ -220,7 +220,7 @@ finally:
     warn "CUDA memory probe unavailable; the native memory check is unchanged"
   fi
 fi
-log "Host memory (GiB): $(awk '/^MemFree:|^MemAvailable:|^Cached:/ {printf \"%s %.1f \", $1, $2/1048576}' /proc/meminfo)"
+log "Host memory (GiB): $(awk '/^MemFree:|^MemAvailable:|^Cached:/ {printf "%s %.1f ", $1, $2/1048576}' /proc/meminfo)"
 avail_gb=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo)   # not free(1): its row labels are translated
 if (( avail_gb >= need_gib )); then
   log "Arguments OK, port $PORT free, ${avail_gb} GiB memory available (this window needs ~$need_gib at start)"
@@ -290,7 +290,7 @@ until api_curl -sf --max-time 5 "$URL/health" >/dev/null 2>&1; do
     fail "only $a GiB memory left while loading (MEM_FLOOR_GIB $MEM_FLOOR_GIB): stopped"
   fi
   if (( SECONDS - start >= next_beat )); then
-    printf '  %s⋯ %ss elapsed, %s GiB on the GPU (%s GiB free)%s\n' "$D" "$((SECONDS - start))" "$(loaded_gib)" "$a" "$R"
+    printf '  %s⋯ %ss elapsed, %s GiB on the GPU (%s GiB host MemAvailable)%s\n' "$D" "$((SECONDS - start))" "$(loaded_gib)" "$a" "$R"
     next_beat=$((next_beat + 15))
   fi
   sleep 3
@@ -325,7 +325,7 @@ IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 printf '\n%s  ✔ %s is now LIVE! on port %s%s\n\n' "$G" "$SERVED" "$PORT" "$R"
 cat <<EOF
     API      http://${IP:-<spark-address>}:$PORT/v1   (model: $SERVED)
-    Loaded   in ${LOADED_S}s · ${avail_gb} GiB was free
+    Loaded   in ${LOADED_S}s · ${avail_gb} GiB host MemAvailable before load
     Model    $MODEL_DIR ($QUANT_LABEL)
     Revision ${UNBOUND_RESOLVED_REV:-${HF_REVISION:-local}}
     Window   $(arg_value --context) tokens · $(arg_value --parallel) at once · $KV_DTYPE KV · drafts $(drafts_label)
