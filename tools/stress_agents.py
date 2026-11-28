@@ -24,8 +24,8 @@ def make_jobs(streams, pads, budgets, efforts, tokens, seed, repetition):
         effort = efforts[(lane+repetition) % len(efforts)]
         task_seed = seed+repetition*1000+lane
         prefix = f"Independent stress case {nonce}/{lane}. "
-        # Lane zero and the first padded lane use the validated coding prompt
-        # at high effort to exercise forced closes; the other lanes have
+        # The first two lanes use the validated coding prompt (the first
+        # default lane requests high effort); the other lanes have
         # objective answers that detect cross-request contamination.
         if lane < 2:
             task = CODE

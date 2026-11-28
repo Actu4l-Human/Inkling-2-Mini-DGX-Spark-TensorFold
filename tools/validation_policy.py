@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Qualification gates. Configurable performance/quality thresholds, mandatory budget and telemetry invariants."""
 import math
-import statistics
 import bench_agents as B
 
 

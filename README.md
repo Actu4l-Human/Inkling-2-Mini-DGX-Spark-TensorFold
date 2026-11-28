@@ -232,7 +232,7 @@ API_URL=http://127.0.0.1:8888 python3 tools/prompt_reuse.py 12000 3 --other
 
 ### Agent profile, patch 0041 and validation
 
-This fork adds an experimental Inkling-specific reasoning cap: count tokens within the model's `<|content_thinking|>` block(s) and force `<|end_message|>` at the cap. The existing lanes' verified-token cut and rollback machinery is reused. Unlike the generic `</think>` path, the answer/tool framing remains model-generated. The capability report disables generic loop guards and separate answer quotas for Inkling; they are not claimed supported. The original 40 engine patches are unchanged. **Patch 0041 has source-level tests but must be compiled and validated on a Spark before relying on the hard cap.** By default `THINKING_BUDGET=0` leaves it disabled; explicit requests can set positive caps or zero to disable a server default. Numeric CLI efforts follow the numeric API range 0..0.99. The hybrid sample uses `REASONING_EFFORT=0.20`.
+This fork adds an experimental Inkling-specific reasoning cap: count tokens within the model's `<|content_thinking|>` block(s) and force `<|end_message|>` at the cap. The existing lanes' verified-token cut and rollback machinery is reused. Unlike the generic `</think>` path, the answer/tool framing remains model-generated. The capability report disables generic loop guards and separate answer quotas for Inkling; they are not claimed supported. The original 40 engine patches are unchanged. **Patch 0041 has passed live short, padded, streamed, non-drafted and concurrent cap tests on the fork's tested Unbound revision; validate each new checkpoint/configuration before relying on it.** By default `THINKING_BUDGET=0` leaves the server cap disabled in the examples; set `1024` for the tested agent profile. Explicit requests can set positive caps or zero to disable a server default. Numeric CLI efforts follow the numeric API range 0..0.99. The hybrid sample uses `REASONING_EFFORT=0.20`.
 
 ```bash
 # Update an existing checkout; preserve local .env and any local benchmark scripts before pulling.
@@ -253,7 +253,7 @@ MODEL_FETCH=0 REASONING_EFFORT=0.2 THINKING_BUDGET=1024 ./start.sh restart
 
 ```bash
 # Self-contained benchmark, supports existing PAD/TOKENS/EFFORT/THINK_BUDGET environment variables.
-python3 tools/bench_agents.py --pad 0,12000 --streams 1,2,4,8 --reps 2 --tokens 4096 --effort 0.2 --json-out validation/agents.json
+python3 tools/bench_agents.py --pad 0,12000 --streams 1,2,4,8 --reps 2 --tokens 8192 --thinking-budget 1024 --effort 0.2 --cache-mode cold --json-out validation/agents.json
 # The old bench_streams.py entry point is repaired; --sizes now means approximate prompt tokens.
 python3 tools/bench_streams.py http://127.0.0.1:8888 --decode-only --streams 1,2,4,8
 python3 tools/needle.py needle 200000 --max-tokens 1024
@@ -272,7 +272,76 @@ python3 tools/validate.py --profile quick --output validation/quick.json
 python3 tools/validate.py --profile full --baseline validation/quick.json --output validation/full.json
 ```
 
-The environment examples opt into `VALIDATE_ON_START=quick` (the launcher default for an existing .env is 0). Set to `quick` or `full` to generate a report after readiness for each revision, image, validation-tool hash and effective serving configuration under `$STATE_DIR/validation/`. A previous PASS for that fingerprint is reused; FAIL/UNCHECKED/PARTIAL is not. Full runs include the sandboxed code tests and can be lengthy; prepare the local image first. Use `VALIDATE_ON_START=0` to skip automated checks. With `VALIDATION_REQUIRED=1`, a nonpassing report makes startup return nonzero but leaves the server running for diagnosis. Reports do **not** automatically promote or roll back a checkpoint; choose the last known revision with `HF_REVISION=<sha>` and restart. Manual validation requires explicit revision/patch/image/tool hash flags to bind its report to provenance, otherwise these fields are marked unverified-local. Use `API_KEY` if the server is authenticated. Reports stay local; no telemetry is sent outside the configured inference endpoint.
+
+#### Qualification v2 (unchanged 41-patch engine)
+
+Full qualification now uses a **1,024-token reasoning cap, 8,192 total generated tokens, effort 0.2**, 1/2/4/8 streams, 0/12K padded prompts and two repetitions (60 measured requests in cold mode). A visible answer that ends at the length limit is not a normal completion. Every repetition must meet both the visible-answer and normal-text-completion thresholds (100% by default); every capped request must include valid reasoning usage and respect its own cap. These gates do not prove the generated code is correct; the separate isolated code tests remain required. Performance floors and ceilings are optional, not derived from a single historical timing. Mixed-agent qualification adds two batches of eight requests with 0/3K/12K/24K contexts and 128/512/1024/2048 reasoning budgets, independent synthetic retrieval answers, and at least one request observed at its cap.
+
+```bash
+# Existing healthy local server: no engine rebuild or restart needed.
+docker pull python:3.12-alpine
+python3 tools/validate.py --list-checks
+python3 tools/validate.py --profile full --output validation/full-v2.json
+
+# Continue an interrupted report, or retry every nonpassing / missing check.
+python3 tools/validate.py --resume --output validation/full-v2.json
+python3 tools/validate.py --resume --retry-failed --output validation/full-v2.json
+
+# Rerun just the matrix without discarding other test results.
+python3 tools/validate.py --resume --only agent_throughput --output validation/full-v2.json
+
+# New targeted report. --only infers full for a full-only check.
+python3 tools/validate.py --only agent_throughput --output validation/agents-v2.json
+python3 tools/validate.py --only mixed_agents --output validation/mixed-v2.json
+```
+
+Every invocation runs a live health check. A targeted command exits successfully when its selected checks pass, but the report is PARTIAL unless every required profile check has passed. Resume is limited to the same running container/session, revision, engine image, tool hash and exact validation plan, including thresholds and the sandbox image ID. Changed criteria or a restarted container require a fresh report. Old schema-1 reports are comparison baselines only; they cannot certify v2's stricter gates. `--overwrite` archives an existing report rather than silently replacing it. Failed checks and earlier attempts remain in the report history. Reports are saved atomically after each check with an exclusive report lock. An interrupted or missing check cannot certify the profile.
+
+Local provenance is discovered from the running host-network Docker container when validating a loopback URL on the Spark. For a different container name, use `--container-name`. Remote endpoints can create unverified reports; remote resume requires operator-supplied `--deployment-id`, `--revision`, `--patch-hash`, and `--image-id` matching the original report. Those remote labels are attestations, not independent proof of the deployed artifact. Do not put credentials in the URL; use `API_KEY`.
+
+#### Cold and warm benchmarks
+
+```bash
+# Paired comparison: same prompt and sampling seed, cold request then warm replay.
+python3 tools/bench_agents.py --pad 12000 --streams 4 --reps 2 --cache-mode both \
+  --tokens 8192 --thinking-budget 1024 --json-out validation/cold-warm.json
+# Warm-only: prime each exact prompt with a separate short generation.
+python3 tools/bench_agents.py --pad 12000 --streams 4 --cache-mode warm --json-out validation/warm.json
+# Mixed-context / mixed-budget stress.
+python3 tools/stress_agents.py --json-out validation/mixed-stress.json
+```
+
+Fresh prompt prefixes contain a random run nonce before filler, so previous long prompt states cannot accidentally make a new cold measurement warm. Seed and nonce are recorded. Paired runs reuse the exact prompt; priming cost is recorded separately, not counted in measured throughput. There is no global cache flush. The actual cached-token ratio is reported per request and batch. Full qualification defaults to cold mode, with a maximum 10% cached ratio on padded requests of at least 2,048 tokens; warm qualification requires at least 90% reuse for each such request. Short prompts share a substantial template prefix, so their ratios are reported without a cache classification gate. `--cache-mode both` doubles measured matrix work. `replay` is a standalone diagnostic that retains the previous deterministic prefix; it is not a qualification cache mode.
+
+#### Configurable qualification criteria
+
+CLI flags take precedence over `VALIDATION_*` environment values and then defaults. Resume takes the original saved plan unless an explicitly supplied value is identical. Set `VALIDATION_*` in .env for automatic startup validation; ordinary manual Python commands read exported environment variables, not .env. See `python3 tools/validate.py --help` and the environment examples for the full list.
+
+| Flag | Default | Meaning |
+|---|---:|---|
+| `--tokens` | 8192 | Total generated tokens per agent benchmark request |
+| `--thinking-budget` | 1024 | Positive hard cap; zero is not a qualification setting |
+| `--effort` | 0.2 | Benchmark reasoning effort |
+| `--streams`, `--pads`, `--reps`, `--seed` | 1,2,4,8 / 0,12000 / 2 / 1234 | Matrix shape and sampling seed |
+| `--cache-mode` | cold | cold, warm, both |
+| `--min-visible`, `--min-completed` | 1.0 / 1.0 | Per-repetition minimum fraction |
+| `--cold-max-ratio`, `--warm-min-ratio` | 0.10 / 0.90 | Per-request cache thresholds on padded prompts |
+| `--cache-min-pad` | 2048 | Apply cache gate at this requested padding or higher |
+| `--min-tps` | 0 | Optional per-batch aggregate wall TPS floor |
+| `--max-ttft-p95` | 0 | Optional per-batch TTFT p95 ceiling in seconds |
+| `--mixed-streams`, `--mixed-pads`, `--mixed-budgets` | 8 / 0,3000,12000,24000 / 128,512,1024,2048 | Mixed-agent coverage |
+| `--mixed-efforts`, `--mixed-reps`, `--mixed-tokens` | high,0.2,0.4,0.6 / 2 / 8192 | Mixed-agent workload settings |
+| `--min-mixed-accuracy` | 1.0 | Minimum objective retrieval accuracy per mixed batch |
+
+The budget invariant is mandatory even if completion thresholds are deliberately lowered. A custom plan is not equivalent to the default full qualification. Comparison reports only match performance cells when benchmark configuration and criteria match (cache conditions remain measured, not assumed).
+
+```bash
+python3 tools/validate.py --profile full --cache-mode both \
+  --baseline validation/full-v2.json --output validation/full-paired.json
+```
+
+The environment examples opt into `VALIDATE_ON_START=quick` (existing .env defaults to 0). Set to quick or full for an automatic report under `$STATE_DIR/validation/`. A cached whole-profile PASS is reused only for the same revision, image, weight stamp, effective serving configuration, tool source hash and qualification-plan hash. Failed/partial reports from a previous container are archived before new validation; no cross-session evidence is merged. Full validation can be lengthy. Prepare the sandbox image first. `VALIDATION_REQUIRED=1` makes startup return nonzero on a nonpassing report but leaves the server running. No automatic promotion, rollback or external telemetry is implemented.
+
 
 
 ### Updates and rollback
