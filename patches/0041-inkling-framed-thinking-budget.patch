@@ -259,9 +259,9 @@ diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
          const budget_field = f.get("thinking_budget");
 -        const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
 +        const budget: i64 = if (framed_reasoning and budget_field != null) blk: {
-+            const n = budget_field.?.int64() orelse return cx.refuse("thinking_budget must be a nonnegative integer");
-+            if (n < 0 or n > std.math.maxInt(u32)) return cx.refuse("thinking_budget must be in 0..4294967295");
-+            break :blk n;
++            const requested_budget = budget_field.?.int64() orelse return cx.refuse("thinking_budget must be a nonnegative integer");
++            if (requested_budget < 0 or requested_budget > std.math.maxInt(u32)) return cx.refuse("thinking_budget must be in 0..4294967295");
++            break :blk requested_budget;
 +        } else if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
          if (budget > 0 and !srv.info.capability(.thinking_budget))
              return cx.refuse("thinking_budget is not supported by this native engine");
