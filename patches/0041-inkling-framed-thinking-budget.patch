@@ -1,0 +1,321 @@
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -67,6 +67,9 @@
+     decode_spans: []const [2]u32 = &.{},
+     /// Most reply tokens inside a think block before the engine writes ``think_close`` (0: no limit).
+     think_budget: u32 = 0,
++    /// Optional explicit reasoning-start marker. With it, count only tokens inside reasoning blocks.
++    think_start: ?u32 = null,
++    think_tool: ?u32 = null, // a tool payload is not reasoning, even if it spells a reasoning marker
+     think_close: []const u32 = &.{},
+     think_end: ?u32 = null,
+     /// Reply tokens after ``think_end`` at most, within ``max_tokens`` (0: ``max_tokens`` alone; Info.answer_limit).
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -57,6 +57,8 @@
+         .cancel_check = .{ .ptr = job, .check = LaneHost.cancelled },
+         .yield_check = if (r.background and r.max_tokens == 0) .{ .ptr = job, .check = LaneHost.yieldsTo } else null,
+         .think_budget = r.think_budget,
++        .think_start = if (r.think_start) |t| t else -1,
++        .think_tool = if (r.think_tool) |t| t else -1,
+         .think_close = r.think_close,
+         .think_end = if (r.think_end) |t| t else -1,
+         .answer_max = r.answer_max,
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -129,6 +129,8 @@
+     cancel_check: ?CancelCheck = null,
+     yield_check: ?CancelCheck = null, // a background prompt pass: real work waits, so it keeps what it has and stops
+     think_budget: u32 = 0,
++    think_start: i64 = -1,
++    think_tool: i64 = -1,
+     think_close: []const u32 = &.{},
+     think_end: i64 = -1,
+     think_open: ?bool = null, // null: open when a budget is set (the server's rule)
+@@ -168,6 +170,10 @@
+     cancel_check: ?CancelCheck,
+     yield_check: ?CancelCheck,
+     think_budget: u32,
++    think_start: i64 = -1,
++    think_tool: i64 = -1,
++    think_count: u32 = 0, // total reasoning payload tokens across explicitly framed blocks
++    think_in_tool: bool = false,
+     think_close: []const u32,
+     think_end: i64,
+     think_open: bool,
+@@ -274,9 +280,11 @@
+             .cancel_check = spec.cancel_check,
+             .yield_check = spec.yield_check,
+             .think_budget = spec.think_budget,
++            .think_start = spec.think_start,
++            .think_tool = spec.think_tool,
+             .think_close = spec.think_close,
+             .think_end = spec.think_end,
+-            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
++            .think_open = spec.think_open orelse (spec.think_start < 0 and (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0))),
+             .answer_max = spec.answer_max,
+             .loop_guard = spec.loop_guard,
+             .loop_stop = spec.loop_stop,
+@@ -401,8 +409,46 @@
+         return s.think_open and s.think_budget > 0 and s.think_close.len > 0;
+     }
+ 
++    /// Explicit framing (Inkling): a reply starts outside thinking; the budget spans every thinking block.
++    /// Keep this preview pure: speculative verification can contain a start or end marker in the same round.
++    const FramedThought = struct {
++        open: bool,
++        tool: bool,
++        count: u32,
++
++        fn observe(x: *FramedThought, s: *const Stream, t: i64) void {
++            if (t == s.think_end) {
++                x.open = false;
++                x.tool = false;
++            } else if (t == s.think_tool and s.think_tool >= 0 and !x.tool) {
++                x.open = false;
++                x.tool = true;
++            } else if (t == s.think_start and !x.tool) {
++                x.open = true;
++            } else if (x.open) {
++                x.count +|= 1;
++            }
++        }
++    };
++
++    fn framedThought(s: *const Stream) FramedThought {
++        return .{ .open = s.think_open, .tool = s.think_in_tool, .count = s.think_count };
++    }
++
+     /// The index the thinking budget replaces with `think_close[0]`, or null if the block closed first.
+     pub fn thinkCut(s: *const Stream, tokens: anytype) ?usize {
++        if (s.think_start >= 0) {
++            if (s.think_budget == 0 or s.think_close.len == 0) return null;
++            var state = s.framedThought();
++            for (tokens, 0..) |t, i| {
++                const token = @as(i64, t);
++                // The actual closing marker is allowed at the cap. A natural EOS may end the reply.
++                if (token >= 0 and token <= std.math.maxInt(u32) and s.isEos(@intCast(token))) return null;
++                if (state.open and state.count >= s.think_budget and token != s.think_end) return i;
++                state.observe(s, token);
++            }
++            return null;
++        }
+         if (!s.budgetActive()) return null;
+         const done = s.emitted().len;
+         for (tokens, 0..) |t, i| {
+@@ -414,18 +460,21 @@
+ 
+     /// The thinking budget's cut falls within the next `rows` tokens.
+     pub fn budgetWithin(s: *const Stream, rows: usize) bool {
++        if (s.think_start >= 0) return s.think_budget > 0 and s.think_close.len > 0 and @as(u64, s.think_count) + rows > s.think_budget;
+         return s.budgetActive() and s.emitted().len + rows >= s.think_budget;
+     }
+ 
+     /// Python `think_cut([-1]) == 0`: the next position is the budget's cut.
+     pub fn cutsNext(s: *const Stream) bool {
++        if (s.think_start >= 0) return s.budgetActive() and s.think_count >= s.think_budget;
+         return s.budgetActive() and s.emitted().len + 1 >= s.think_budget;
+     }
+ 
+     /// Begin the thinking budget's close: its first token now, the rest forced after it.
+     pub fn startClose(s: *Stream, gpa: Allocator) !u32 {
+         try s.force.ensureTotalCapacity(gpa, s.think_close.len - 1);
+-        s.think_open = false;
++        // A framed cut can follow a start marker in the same verified batch. Leave its state for commit.
++        if (s.think_start < 0) s.think_open = false;
+         s.force.clearRetainingCapacity();
+         s.force.appendSliceAssumeCapacity(s.think_close[1..]);
+         return s.think_close[0];
+@@ -434,7 +483,10 @@
+     /// Tokens a round may commit before the length limit or the thinking budget's cut.
+     pub fn draftRoom(s: *const Stream) i64 {
+         var room = s.budgetLeft();
+-        if (s.budgetActive()) room = @min(room, @as(i64, s.think_budget) - @as(i64, @intCast(s.emitted().len)));
++        if (s.budgetActive()) {
++            const remaining = if (s.think_start >= 0) @as(i64, s.think_budget) - @as(i64, s.think_count) + 1 else @as(i64, s.think_budget) - @as(i64, @intCast(s.emitted().len));
++            room = @min(room, remaining);
++        }
+         return room;
+     }
+ 
+@@ -489,7 +541,13 @@
+             s.context.appendAssumeCapacity(t);
+             if (rows.len > 0) s.rows.appendAssumeCapacity(rows[i]);
+             landed += 1;
+-            if (@as(i64, t) == s.think_end) {
++            if (s.think_start >= 0) {
++                var state = s.framedThought();
++                state.observe(s, @as(i64, t));
++                s.think_open = state.open;
++                s.think_in_tool = state.tool;
++                s.think_count = state.count;
++            } else if (@as(i64, t) == s.think_end) {
+                 s.think_open = false;
+                 if (s.answer_from == null) s.answer_from = s.emitted().len;
+             }
+@@ -604,3 +662,37 @@
+     try std.testing.expectEqual(@as(usize, 4), try long.commit(gpa, &.{ 5, 6, 7, 8, 9 }, &.{}));
+     try std.testing.expectEqual(Reason.length, long.reason);
+ }
++
++test "explicit thinking: cap inside a verified batch, natural close and later blocks" {
++    const gpa = std.testing.allocator;
++    var s = try Stream.init(gpa, .{ .id = "inkling", .prompt = &.{1}, .max_new = 40, .think_budget = 3, .think_start = 90, .think_end = 91, .think_tool = 92, .think_close = &.{91} });
++    defer s.deinit(gpa);
++    try std.testing.expect(!s.think_open);
++    try std.testing.expectEqual(@as(?usize, 5), s.thinkCut(&[_]u32{ 80, 90, 5, 6, 7, 8, 9 }));
++    const close = try s.startClose(gpa);
++    try std.testing.expectEqual(@as(u32, 91), close);
++    _ = try s.commit(gpa, &.{ 80, 90, 5, 6, 7, close }, &.{});
++    try std.testing.expectEqual(@as(u32, 3), s.think_count);
++    try std.testing.expect(!s.think_open);
++    try std.testing.expectEqual(@as(?usize, 2), s.thinkCut(&[_]u32{ 80, 90, 5 }));
++    try std.testing.expectEqual(@as(?usize, null), s.thinkCut(&[_]u32{ 80, 90, 91, 80, 92, 90, 99, 91 }));
++    _ = try s.commit(gpa, &.{ 80, 92, 90, 99, 91 }, &.{});
++    try std.testing.expectEqual(@as(u32, 3), s.think_count);
++}
++
++test "explicit thinking: count across rounds and do not cut a direct answer" {
++    const gpa = std.testing.allocator;
++    var s = try Stream.init(gpa, .{ .id = "framed", .prompt = &.{1}, .max_new = 40, .think_budget = 2, .think_start = 90, .think_end = 91, .think_close = &.{91} });
++    defer s.deinit(gpa);
++    try std.testing.expectEqual(@as(?usize, null), s.thinkCut(&[_]u32{ 80, 5, 6, 7, 91 }));
++    _ = try s.commit(gpa, &.{ 80, 90, 5 }, &.{});
++    try std.testing.expectEqual(@as(i64, 2), s.draftRoom());
++    try std.testing.expect(!s.cutsNext());
++    _ = try s.commit(gpa, &.{6}, &.{});
++    try std.testing.expect(s.cutsNext());
++    try std.testing.expectEqual(@as(?usize, null), s.thinkCut(&[_]u32{91}));
++    try std.testing.expectEqual(@as(?usize, 0), s.thinkCut(&[_]u32{7}));
++    _ = try s.commit(gpa, &.{try s.startClose(gpa)}, &.{});
++    try std.testing.expect(!s.cutsNext());
++    try std.testing.expectEqual(@as(u32, 2), s.think_count);
++}
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -155,6 +155,8 @@
+     eos: []const u32 = &.{},
+     think_close: []const u32 = &.{},
+     think_close_end: ?u32 = null,
++    think_start: ?u32 = null,
++    think_tool: ?u32 = null,
+     metrics: metrics.Metrics,
+     /// Scheduler load the engine publishes as it works, and this server's identity and activity (load_ledger.zig).
+     load: api.load_ledger.Ledger,
+@@ -255,7 +257,30 @@
+             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
+             srv.think_close_end = end;
+         }
+-        srv.info.thinking_applicable = srv.close_id != null;
++        if (text.vtable.format == .inkling) {
++            const markers = @import("inkling_reply.zig").markers;
++            const begin = text.tokenId(markers.thinking);
++            const finish = text.tokenId(markers.end);
++            srv.think_start = null;
++            srv.think_tool = null;
++            srv.think_close = &.{};
++            srv.think_close_end = null;
++            if (begin != null and finish != null and begin.? != finish.? and std.mem.indexOfScalar(u32, srv.eos, finish.?) == null) {
++                srv.think_start = begin;
++                srv.think_tool = text.tokenId(markers.tool_json);
++                srv.think_close_end = finish;
++                srv.think_close = try a.dupe(u32, &.{finish.?});
++            }
++            // Named/numeric effort is a template control; the model may still reason at "none".
++            srv.thinking_switch = true;
++            srv.info.thinking_budget = srv.info.thinking_budget and srv.think_start != null;
++            // The generic loop and separate answer-quota implementations assume one initial think block.
++            srv.info.loop_guard = false;
++            srv.info.answer_limit = false;
++            srv.info.thinking_applicable = srv.info.thinking_budget;
++        } else {
++            srv.info.thinking_applicable = srv.close_id != null;
++        }
+         srv.info.thinking_switch = try @import("prompt.zig").thinkingSwitch(srv);
+         if (srv.info.prefill_step > 0) {
+             srv.chunks = try chunk_plan.markers(srv, a, srv.info.prefill_step);
+@@ -289,6 +314,7 @@
+     /// The effort the template hears: the request's name, or this server's default.
+     pub fn effortFor(srv: *const Server, explicit: ?[]const u8) ?[]const u8 {
+         const e = explicit orelse srv.config.reasoning_effort orelse (if (srv.text.vtable.format == .kimi) "max" else return null);
++        // Numeric CLI defaults take the same rounding path as numeric request values in fields.thinkingFields.
+         return fields.coerceEffort(e, srv.effort_levels);
+     }
+ 
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -218,19 +218,22 @@
+     try srv.checkFeatures(cx, f, input.tools.len > 0, reasoning, input.chat_route, rendered.ids, input.tools, &request);
+     server_mod.nameStructure(input.format, &request);
+     errdefer srv.release(false, request);
+-    if (reasoning) {
++    const framed_reasoning = input.prompt == null and srv.text.vtable.format == .inkling;
++    if (reasoning or framed_reasoning) {
+         const budget_field = f.get("thinking_budget");
+         const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
+         if (budget > 0 and !srv.info.capability(.thinking_budget))
+             return cx.refuse("thinking_budget is not supported by this native engine");
+-        if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
++        if (srv.think_close.len > 0 and srv.info.capability(.loop_guard)) request.loop_guard = srv.config.loop_guard;
+         request.loop_stop = request.loop_guard and srv.config.loop_stop;
+         if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
+             if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+             request.think_close = srv.think_close;
+             request.think_end = srv.think_close_end;
++            request.think_start = srv.think_start;
++            request.think_tool = srv.think_tool;
+         }
+-        @import("tool_think.zig").apply(&request, srv.config.tool_think_close and srv.info.capability(.thinking_budget) and (fields_mod.flag(f, "tool_call_required") orelse false), srv.think_close, srv.think_close_end);
++        if (!framed_reasoning) @import("tool_think.zig").apply(&request, srv.config.tool_think_close and srv.info.capability(.thinking_budget) and (fields_mod.flag(f, "tool_call_required") orelse false), srv.think_close, srv.think_close_end);
+         // The answer quota is separate only on engines that enforce it.
+         if (srv.info.capability(.answer_limit)) @import("thinking_reserve.zig").apply(&request, srv.config.thinking_reserve, if (window > 0) window - n else std.math.maxInt(u32), srv.think_close_end);
+     }
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -357,14 +357,17 @@
+ /// One flag's own checks and its effect on `out`; a config file's entry is checked with it before the merge.
+ pub fn one(a: Allocator, out: *Args, repeated: *Repeated, flag: Flag, value: ?[]const u8, u: *Usage) error{ Usage, OutOfMemory }!void {
+     // --profile names its own refusals (apply); other flags keep the table's generic invalid-choice line
+-    if (value) |v| if (flag.choices.len > 0 and !std.mem.eql(u8, flag.name, "--profile")) for (flag.choices) |c| {
++    const numeric_effort = if (value) |v| if (std.mem.eql(u8, flag.name, "--reasoning-effort")) @import("fields.zig").effortNumber(v) else null else null;
++    if (numeric_effort) |n| if (!(n >= 0 and n <= 0.99)) return fail(u, a, "argument --reasoning-effort: numeric effort must be in [0, 0.99]: '{s}'", .{value.?});
++    if (value) |v| if (flag.choices.len > 0 and !std.mem.eql(u8, flag.name, "--profile") and numeric_effort == null) for (flag.choices) |c| {
+         if (std.mem.eql(u8, c, v)) break;
+     } else return fail(u, a, "argument {s}: invalid choice: '{s}'", .{ flag.name, v });
+     if (!flag.native) return fail(u, a, "{s} is not served by the native engine yet; the Python engine 0.6.6 serves it: python -m pip install git+https://github.com/ashhart/TensorFold.git@v0.6.6", .{flag.name});
+     if (flag.native_values) |allowed| if (value) |v| for (allowed) |x| {
+         if (std.mem.eql(u8, x, v)) break;
+     } else return fail(u, a, "{s} {s} is not served by the native engine; the Python engine 0.6.6 serves it: python -m pip install git+https://github.com/ashhart/TensorFold.git@v0.6.6", .{ flag.name, v });
+-    try apply(a, out, flag.name, value, u, repeated);
++    const normalized = if (numeric_effort) |n| try std.fmt.allocPrint(a, "{d}", .{@round(@round(n * 1000.0) / 1000.0 * 100.0) / 100.0}) else value;
++    try apply(a, out, flag.name, normalized, u, repeated);
+ }
+ 
+ /// --spill-gib writes to the conversation store: beside --learn's shared prefixes only with --learn-conversations.
+diff --git a/zig/src/server/effort_cli_audit_test.zig b/zig/src/server/effort_cli_audit_test.zig
+--- a/zig/src/server/effort_cli_audit_test.zig
++++ b/zig/src/server/effort_cli_audit_test.zig
+@@ -21,3 +21,17 @@
+     try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--reasoning-effort", "none" }, &usage));
+     try std.testing.expect(!(try cli.parse(a, &.{ "m", "--no-thinking" }, &usage)).thinking);
+ }
++
++test "Inkling numeric CLI effort uses the API range and precision" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var usage: cli.Usage = .{};
++    const args = try cli.parse(a, &.{ "m", "--reasoning-effort", "0.54" }, &usage);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.54), fields.effortNumber(args.reasoning_effort.?).?, 0.000001);
++    const rounded = try cli.parse(a, &.{ "m", "--reasoning-effort", "0.543" }, &usage);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.54), fields.effortNumber(rounded.reasoning_effort.?).?, 0.000001);
++    for ([_][]const u8{ "-0.1", "1", "nan", "bogus" }) |bad| {
++        try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--reasoning-effort", bad }, &usage));
++    }
++}
