@@ -167,7 +167,7 @@ Prefill doesn't depend on the drafter.
 
 ## Unbound-next branch (experimental)
 
-This fork follows [nokeepai/Inkling-2-Mini-Unbound](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)'s current `main` revision rather than hard-coding a release. It expects the native single-shard ModelOpt NVFP4 checkpoint, not GGUF or an adapter. TensorFold and DFlash2 remain independently pinned. This branch adds upstream [PR #2](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/2), head `b884a25437a652f087acc29428ed1550f0fd394c`, to patches 0001–0030. The upstream PR is experimental; its reported GPU tests used the official checkpoint, not Unbound.
+This fork follows [nokeepai/Inkling-2-Mini-Unbound](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)'s current `main` revision rather than hard-coding a release. It expects the native single-shard ModelOpt NVFP4 checkpoint, not GGUF or an adapter. TensorFold and DFlash2 remain independently pinned. This branch adds upstream [PR #2](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/2), head `b884a25437a652f087acc29428ed1550f0fd394c`, to patches 0001–0030, plus this fork's experimental 0041 reasoning-budget patch. The upstream PR is experimental; its reported GPU tests used the official checkpoint, not Unbound.
 
 ```bash
 git clone --branch unbound-next https://github.com/Actu4l-Human/Inkling-2-Mini-DGX-Spark-TensorFold.git
@@ -177,7 +177,7 @@ chmod 600 .env
 ./start.sh
 ```
 
-The example selects Unbound with 8 concurrent slots, 262,144 context tokens per slot, DFlash2, native vision, FP8 KV, high reasoning effort, and local-only listening. No model weights are included.
+The example selects Unbound with 8 concurrent slots, 262,144 context tokens per slot, DFlash2, native vision, FP8 KV, low reasoning effort, and local-only listening. No model weights are included.
 
 | `MODEL_VARIANT` | Checkpoint | Download |
 | --- | --- | --- |
@@ -229,6 +229,50 @@ API_URL=http://127.0.0.1:8888 python3 tools/exact.py
 API_URL=http://127.0.0.1:8888 python3 tools/prompt_reuse.py 12000 3 --other
 ```
 
+
+### Agent profile, patch 0041 and validation
+
+This fork adds an experimental Inkling-specific reasoning cap: count tokens within the model's `<|content_thinking|>` block(s) and force `<|end_message|>` at the cap. The existing lanes' verified-token cut and rollback machinery is reused. Unlike the generic `</think>` path, the answer/tool framing remains model-generated. The capability report disables generic loop guards and separate answer quotas for Inkling; they are not claimed supported. The original 40 engine patches are unchanged. **Patch 0041 has source-level tests but must be compiled and validated on a Spark before relying on the hard cap.** By default `THINKING_BUDGET=0` leaves it disabled; explicit requests can set positive caps or zero to disable a server default. Numeric CLI efforts follow the numeric API range 0..0.99. The hybrid sample uses `REASONING_EFFORT=0.20`.
+
+```bash
+# Update an existing checkout; preserve local .env and any local benchmark scripts before pulling.
+git fetch origin
+git switch unbound-next
+git pull --ff-only
+bash tests/config-test.sh
+MODEL_FETCH=0 REASONING_EFFORT=0.2 THINKING_BUDGET=0 VALIDATE_ON_START=0 ./start.sh restart
+# Verify the budget behavior with the new engine (short and padded DSpark paths in the suite).
+API_URL=http://127.0.0.1:8888 python3 tools/agent_checks.py budget
+# Only after validation passes:
+MODEL_FETCH=0 REASONING_EFFORT=0.2 THINKING_BUDGET=1024 ./start.sh restart
+```
+
+`RECLAIM_CHECKPOINT_CACHE=1` (default) asks Linux to evict clean file-cache pages for only the model and drafter weights. The updater also advises files it hashes/copies/downloads. New weight files are flushed before advice; no sudo or global `drop_caches` is used. The kernel may retain pages, so reclamation is not guaranteed. `CUDA_PREFLIGHT=1` prints a CUDA-driver free-memory reading before loading; the existing host floor and native CUDA ledger remain authoritative. Disable either diagnostic independently with 0. Keep the 12 GiB reserve and verified snapshot rollback. No security claims are made for the model or the cache.
+
+```bash
+# Self-contained benchmark, supports existing PAD/TOKENS/EFFORT/THINK_BUDGET environment variables.
+python3 tools/bench_agents.py --pad 0,12000 --streams 1,2,4,8 --reps 2 --tokens 4096 --effort 0.2 --json-out validation/agents.json
+# The old bench_streams.py entry point is repaired; --sizes now means approximate prompt tokens.
+python3 tools/bench_streams.py http://127.0.0.1:8888 --decode-only --streams 1,2,4,8
+python3 tools/needle.py needle 200000 --max-tokens 1024
+python3 tools/reasoning_sweep.py --efforts .2,.4,.54,.6 --seeds 1234,4321,2026 --json-out validation/reasoning.json
+python3 tools/agent_checks.py all
+```
+
+Benchmarks measure end-to-end wall throughput including reasoning, prefill and scheduling, plus per-request reported decode rates, TTFT, visible answers and finish reasons. A length-truncated or reasoning-only reply is not proof of task success. Needle tests retain the original deterministic filler and now report the answer, finish reason, reasoning tokens and whether retrieval occurred only in reasoning.
+
+For **code correctness** the harness requests small deterministic Python functions and compares outputs with fixed test cases. Candidate code executes only inside an explicitly available disposable local Docker image, with no network, no host mounts or credentials, non-root user, read-only rootfs, dropped capabilities, resource/output limits and timeout. Docker is not a VM security boundary. Prefer a dedicated disposable VM/rootless runtime for truly hostile generated code; the checks are not adversarially tamper-proof. The harness never executes model-requested tools; vision tests use generated PNG data URLs and tool tests use inert synthetic results. Explicitly pull the test image when you intend to enable code checks:
+
+```bash
+docker pull python:3.12-alpine
+python3 tools/codecheck.py --efforts .2,.4 --seeds 1234,4321 --json-out validation/code.json
+python3 tools/validate.py --profile quick --output validation/quick.json
+python3 tools/validate.py --profile full --baseline validation/quick.json --output validation/full.json
+```
+
+The environment examples opt into `VALIDATE_ON_START=quick` (the launcher default for an existing .env is 0). Set to `quick` or `full` to generate a report after readiness for each revision, image and effective serving configuration under `$STATE_DIR/validation/`. A previous PASS for that fingerprint is reused; FAIL/UNCHECKED/PARTIAL is not. Full runs include the sandboxed code tests and can be lengthy; prepare the local image first. Use `VALIDATE_ON_START=0` to skip automated checks. With `VALIDATION_REQUIRED=1`, a nonpassing report makes startup return nonzero but leaves the server running for diagnosis. Reports do **not** automatically promote or roll back a checkpoint; choose the last known revision with `HF_REVISION=<sha>` and restart. Manual validation requires explicit revision/patch/image flags to bind its report to provenance, otherwise these fields are marked unverified-local. Use `API_KEY` if the server is authenticated. Reports stay local; no telemetry is sent outside the configured inference endpoint.
+
+
 ### Updates and rollback
 
 On each actual start/restart (unless already running and no restart requested), the updater obtains the current commit SHA and file metadata from the Hub. Downloads use that immutable commit, not the moving branch. Runtime files are checked against the published LFS SHA-256 or Git blob ID, then stored in a revision-specific snapshot. Unchanged files are reused; verified older snapshots remain on disk. The existing legacy Unbound V3 download is also considered for reuse if its content matches. The standard preparation script still validates model layout, target/MTP and DFlash2 hashes. A failed sync or unsupported layout does not stop the running container. This is not a hot reload; restart to load an update.
@@ -250,7 +294,7 @@ MODEL_VARIANT=derisked ./start.sh restart
 MODEL_VARIANT=unbound ./start.sh restart
 ```
 
-When migrating an existing .env, back it up and remove manually pinned `MODEL_DIR`, `MODEL_LABEL`, `SERVED_NAME`, `HF_REPO`, `HF_REVISION`, `SHARD_SHA256`, `MTP_SHA256` and `MODEL_FETCH` settings unless deliberately overriding. Unbound's expected weight hashes are derived from the selected Hub commit, not local hash overrides. The current compiled CLI accepts named reasoning efforts (`low`, `medium`, `high`, `xhigh`); use `high` rather than passing numeric `0.9` to the CLI.
+When migrating an existing .env, back it up and remove manually pinned `MODEL_DIR`, `MODEL_LABEL`, `SERVED_NAME`, `HF_REPO`, `HF_REVISION`, `SHARD_SHA256`, `MTP_SHA256` and `MODEL_FETCH` settings unless deliberately overriding. Unbound's expected weight hashes are derived from the selected Hub commit, not local hash overrides. Patch 0041 adds numeric CLI reasoning effort in the range 0..0.99 and retains active named efforts. For agent workloads, start with low/0.2; higher efforts and hard caps require task-specific validation.
 
 **Validation status:** V3 architecture and all three weight hashes passed on a DGX Spark. Newer releases must retain the supported runtime file layout and architecture; passing hashes does not guarantee working inference. Full inference, vision, tool calls, DFlash2 acceptance and concurrent performance must be validated for each release. Published upstream benchmarks below describe stock/Derisked, not Unbound. Keep the endpoint behind trusted network controls and enforce external authorization and least-privilege sandboxing. Model behavior and tool-name filtering are not security boundaries.
 

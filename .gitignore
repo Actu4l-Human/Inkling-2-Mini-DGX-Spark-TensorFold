@@ -21,3 +21,6 @@ __pycache__/
 *.md
 !README.md
 !CREDITS.md
+
+# Local regression reports (never publish generated output by accident)
+validation/

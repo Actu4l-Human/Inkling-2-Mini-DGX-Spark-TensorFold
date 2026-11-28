@@ -249,7 +249,7 @@ diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
 diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
 --- a/zig/src/server/chat.zig
 +++ b/zig/src/server/chat.zig
-@@ -218,19 +218,27 @@
+@@ -218,19 +218,26 @@
      try srv.checkFeatures(cx, f, input.tools.len > 0, reasoning, input.chat_route, rendered.ids, input.tools, &request);
      server_mod.nameStructure(input.format, &request);
      errdefer srv.release(false, request);
