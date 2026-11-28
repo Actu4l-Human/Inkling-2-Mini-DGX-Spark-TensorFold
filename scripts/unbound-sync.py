@@ -16,6 +16,8 @@ import sys
 import tempfile
 from urllib.parse import quote
 
+from checkpoint_cache import advise_fd, evict
+
 HUB = "https://huggingface.co"
 TARGET = "model-00001-of-00001.safetensors"
 MTP = "mtp.safetensors"
@@ -136,6 +138,8 @@ def matches(path, spec, saved=None):
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
             h.update(chunk)
+        if spec["size"] >= 64 * 1024 * 1024:
+            advise_fd(f.fileno())
     return h.hexdigest() == spec["digest"] and before == stamp(path)
 
 
@@ -240,6 +244,8 @@ def sync(root, repo, ref, import_dir, names, mode):
                         # Reflink when supported; otherwise copy, never modify older snapshots in place.
                         partial.unlink(missing_ok=True)
                         subprocess.run(["cp", "--reflink=auto", "--", str(candidate), str(partial)], check=True)
+                        if n in (TARGET, MTP):
+                            evict(candidate)
                         break
                 if not matches(partial, spec):
                     if partial.exists() and partial.stat().st_size >= spec["size"]:
@@ -250,6 +256,8 @@ def sync(root, repo, ref, import_dir, names, mode):
                 if not matches(partial, spec):
                     partial.unlink(missing_ok=True)
                     raise ValueError("download failed published hash/size verification: " + n)
+                if n in (TARGET, MTP):
+                    evict(partial, flush=True)
                 os.replace(partial, path)
             verified[n] = stamp(path)
             if n == "model.safetensors.index.json":

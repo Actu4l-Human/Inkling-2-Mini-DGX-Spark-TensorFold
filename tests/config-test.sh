@@ -18,8 +18,8 @@ check() {
 check 'stock|Inkling-2-Mini|1||1.0|'
 check 'derisked|Inkling-2-Mini-Derisked|0||1.0|both' RERISKED=1
 check 'derisked|Inkling-2-Mini-Derisked|0||1.0|both' DERISKED=1
-check 'unbound|Inkling-2-Mini-Unbound|1|high|0.6|both' MODEL_VARIANT=unbound
-check 'unbound|Inkling-2-Mini-Unbound|1|high|0.6|both' MODEL_VARIANT=unbound RERISKED=1
+check 'unbound|Inkling-2-Mini-Unbound|1|low|0.6|both' MODEL_VARIANT=unbound
+check 'unbound|Inkling-2-Mini-Unbound|1|low|0.6|both' MODEL_VARIANT=unbound RERISKED=1
 check 'stock|Inkling-2-Mini|1||1.0|' MODEL_VARIANT=stock RERISKED=1
 check 'unbound|Inkling-2-Mini-Unbound|0|medium|0.7|both' MODEL_VARIANT=unbound MODEL_FETCH=0 REASONING_EFFORT=medium TEMPERATURE=0.7
 if env -i PATH="$PATH" HOME="$tmp/home" MODEL_VARIANT=wrong bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
@@ -40,8 +40,8 @@ env -i PATH="$PATH" HOME="$tmp/home" MODEL_VARIANT=unbound bash -eu -c '
   [[ "$stamp" != "$(weights_stamp)" ]]
 ' _ "$cfg"
 cp "$root/.env.example" .env
-check 'unbound|Inkling-2-Mini-Unbound|1|high|0.6|both'
-check 'stock|Inkling-2-Mini|1|high|0.6|both' MODEL_VARIANT=stock
+check 'unbound|Inkling-2-Mini-Unbound|1|low|0.6|both'
+check 'stock|Inkling-2-Mini|1|low|0.6|both' MODEL_VARIANT=stock
 echo 'PASS: syntax, model selection, legacy aliases, env precedence, latest ref and manifest'
 python3 "$root/tests/unbound-sync-test.py"
 
@@ -77,3 +77,10 @@ env -i PATH="$PATH" HOME="$tmp/home" bash -eu -c '
   [[ "$PROMPT_CACHE_GIB" == 20 && "$VISION" == 1 && "$MEM_CHECK" == 1 ]]
 ' _ "$cfg"
 echo 'PASS: PR #2 profiles, hybrid wiring, paging validation and memory estimation'
+
+env -i PATH="$PATH" HOME="$tmp/home" bash -eu -c '
+  source "$1"
+  [[ "$REASONING_EFFORT" == 0.20 && "$THINKING_BUDGET" == 0 ]]
+  [[ "$RECLAIM_CHECKPOINT_CACHE" == 1 && "$CUDA_PREFLIGHT" == 1 && "$VALIDATE_ON_START" == quick ]]
+' _ "$cfg"
+python3 "$root/tests/tooling-test.py"

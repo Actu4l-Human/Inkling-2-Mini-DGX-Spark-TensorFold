@@ -249,7 +249,7 @@ diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
 diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
 --- a/zig/src/server/chat.zig
 +++ b/zig/src/server/chat.zig
-@@ -218,19 +218,22 @@
+@@ -218,19 +218,27 @@
      try srv.checkFeatures(cx, f, input.tools.len > 0, reasoning, input.chat_route, rendered.ids, input.tools, &request);
      server_mod.nameStructure(input.format, &request);
      errdefer srv.release(false, request);
@@ -257,7 +257,12 @@ diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
 +    const framed_reasoning = input.prompt == null and srv.text.vtable.format == .inkling;
 +    if (reasoning or framed_reasoning) {
          const budget_field = f.get("thinking_budget");
-         const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
+-        const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
++        const budget: i64 = if (framed_reasoning and budget_field != null) blk: {
++            const n = budget_field.?.int64() orelse return cx.refuse("thinking_budget must be a nonnegative integer");
++            if (n < 0 or n > std.math.maxInt(u32)) return cx.refuse("thinking_budget must be in 0..4294967295");
++            break :blk n;
++        } else if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
          if (budget > 0 and !srv.info.capability(.thinking_budget))
              return cx.refuse("thinking_budget is not supported by this native engine");
 -        if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
@@ -293,7 +298,7 @@ diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
          if (std.mem.eql(u8, x, v)) break;
      } else return fail(u, a, "{s} {s} is not served by the native engine; the Python engine 0.6.6 serves it: python -m pip install git+https://github.com/ashhart/TensorFold.git@v0.6.6", .{ flag.name, v });
 -    try apply(a, out, flag.name, value, u, repeated);
-+    const normalized = if (numeric_effort) |n| try std.fmt.allocPrint(a, "{d}", .{@round(@round(n * 1000.0) / 1000.0 * 100.0) / 100.0}) else value;
++    const normalized: ?[]const u8 = if (numeric_effort) |n| try std.fmt.allocPrint(a, "{d}", .{@round(@round(n * 1000.0) / 1000.0 * 100.0) / 100.0}) else value;
 +    try apply(a, out, flag.name, normalized, u, repeated);
  }
  

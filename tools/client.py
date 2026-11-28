@@ -259,10 +259,11 @@ def _stream(path, body, timeout, t0) -> Reply:
                     if delta.get("content"):
                         r.content += delta["content"]
                         got = True
-                    for k in ("reasoning_content", "reasoning"):
-                        if delta.get(k):
-                            r.reasoning += delta[k]
-                            got = True
+                    # TF_REASONING_FIELD=both duplicates the same delta; consume one field only.
+                    thought = delta.get("reasoning_content") or delta.get("reasoning")
+                    if thought:
+                        r.reasoning += thought
+                        got = True
                     for c in delta.get("tool_calls") or []:
                         slot = calls.setdefault(c.get("index", len(calls)), {"id": None, "name": None, "arguments": ""})
                         if c.get("id"):

@@ -19,12 +19,13 @@
 #   DRY_RUN=1 ./start.sh               # print the docker command and exit
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
-#   serving  CONTEXT, PARALLEL, MAX_TOKENS, THINKING, REASONING_EFFORT, DRAFTS, DRAFTER, KV_DTYPE, SHARED_KV, PROMPT_CACHE_GIB, VISION, VISION_URLS,
+#   serving  CONTEXT, PARALLEL, MAX_TOKENS, THINKING, REASONING_EFFORT, THINKING_BUDGET, DRAFTS, DRAFTER, KV_DTYPE, SHARED_KV, PROMPT_CACHE_GIB, VISION, VISION_URLS,
 #            VISION_MAX_IMAGES, VISION_IMAGE_TOKENS, TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
 #   model    MODEL_VARIANT (stock | derisked | unbound), MODEL_FETCH, MODEL_DIR, MODEL_LABEL, HF_REVISION
 #   files    DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, NATIVE_FP_DECODE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
+#            RECLAIM_CHECKPOINT_CACHE=1, CUDA_PREFLIGHT=1, VALIDATE_ON_START=quick|full|0, VALIDATION_REQUIRED=0
 #   engine   every TENSORFOLD_*, TF_INKLING2_*, TF_NVFP4_*, TF_REASONING_*, TF_TOOL_CALL_* and TF_KPROF* variable goes into the
 #            container (TENSORFOLD_API_KEY by name only)
 set -euo pipefail
@@ -43,15 +44,22 @@ for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT is a token count up to 1048576 (the model's window), not $CONTEXT"
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_TOKENS is a token count, not $MAX_TOKENS"
-for v in THINKING DRAFTS VISION VISION_URLS; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
-[[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh)$ ]] ||
-  die "REASONING_EFFORT must be empty, low, medium, high or xhigh for this CLI, not $REASONING_EFFORT"
+for v in THINKING DRAFTS VISION VISION_URLS RECLAIM_CHECKPOINT_CACHE CUDA_PREFLIGHT VALIDATION_REQUIRED; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
+if [[ -n "$REASONING_EFFORT" && ! "$REASONING_EFFORT" =~ ^(minimal|low|medium|high|xhigh|max)$ ]]; then
+  [[ "$REASONING_EFFORT" =~ ^(0(\.[0-9]+)?|\.[0-9]+)$ ]] &&
+    awk -v e="$REASONING_EFFORT" 'BEGIN {exit !(e >= 0 && e <= 0.99)}' ||
+    die "REASONING_EFFORT must be a named active effort or a decimal between 0 and 0.99"
+fi
+[[ "$THINKING_BUDGET" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( THINKING_BUDGET <= 4294967295 )) ||
+  die "THINKING_BUDGET must be an integer in 0..4294967295"
+[[ "$VALIDATE_ON_START" =~ ^(0|quick|full)$ ]] || die "VALIDATE_ON_START is 0, quick or full"
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 
 SERVE_ARGS=(--context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKENS"
             --temperature "$TEMPERATURE" --top-p "$TOP_P" --top-k "$TOP_K")
 if [[ "$THINKING" == 1 ]]; then SERVE_ARGS+=(--thinking); else SERVE_ARGS+=(--no-thinking); fi
 [[ -z "$REASONING_EFFORT" ]] || SERVE_ARGS+=(--reasoning-effort "$REASONING_EFFORT")
+SERVE_ARGS+=(--thinking-budget "$THINKING_BUDGET")
 if [[ "$DRAFTS" != 1 ]]; then SERVE_ARGS+=(--no-drafts)
 elif [[ "$DFLASH2" == 1 ]]; then SERVE_ARGS+=(--drafter "$DRAFTER_MOUNT")
 else SERVE_ARGS+=(--drafter "$MODEL_MOUNT"); fi
@@ -83,9 +91,16 @@ API_HOST="$HOST"; [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] && API_HOST=127.0.
 [[ "$API_HOST" == *:* ]] && API_HOST="[$API_HOST]"
 URL="http://$API_HOST:$PORT"
 
+# Send an optional server key without putting it in the curl command line.
+api_curl() {
+  if [[ -n "${TENSORFOLD_API_KEY:-}" ]]; then
+    printf 'Authorization: Bearer %s\n' "$TENSORFOLD_API_KEY" | curl -H @- "$@"
+  else curl "$@"; fi
+}
+
 running() { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
 served_name() {
-  curl -s --max-time 5 "$URL/v1/models" 2>/dev/null |
+  api_curl -s --max-time 5 "$URL/v1/models" 2>/dev/null |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null
 }
 
@@ -183,6 +198,29 @@ if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
   else die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"; fi
 fi
 need_gib=${MEM_NEED_GIB:-$(mem_need_gib "$(arg_value --context)")}
+# The previous server is stopped and all preparation/hashing is complete. Advise only the exact
+# checkpoint weight files that this deployment uses; do not drop global system caches.
+if (( ! DRY )) && [[ "$RECLAIM_CHECKPOINT_CACHE" == 1 ]]; then
+  cache_files=("$MODEL_DIR/$SHARD_NAME" "$MODEL_DIR/$MTP_NAME")
+  [[ "$DFLASH2" != 1 ]] || cache_files+=("$DRAFTER_DIR/$DRAFTER_NAME")
+  python3 scripts/checkpoint_cache.py "${cache_files[@]}" || warn "targeted cache advice failed; continuing to native memory admission"
+fi
+if (( ! DRY )) && [[ "$CUDA_PREFLIGHT" == 1 ]]; then
+  # A probe is advisory: the actual loader and shared-KV ledger remain the authority.
+  if ! docker run --rm --network none --gpus all --entrypoint python3 "$IMAGE" \
+      -c 'import ctypes as C; d=C.CDLL("libcuda.so.1"); dev=C.c_int(); ctx=C.c_void_p(); free=C.c_size_t(); total=C.c_size_t()
+def ck(n):
+    if n: raise RuntimeError("CUDA driver error "+str(n))
+ck(d.cuInit(0)); ck(d.cuDeviceGet(C.byref(dev),0)); ck(d.cuDevicePrimaryCtxRetain(C.byref(ctx),dev))
+try:
+    ck(d.cuCtxSetCurrent(ctx)); ck(d.cuMemGetInfo_v2(C.byref(free),C.byref(total)))
+    print("CUDA allocatable before load: %.2f GiB free / %.2f GiB total"%(free.value/2**30,total.value/2**30))
+finally:
+    d.cuCtxSetCurrent(C.c_void_p()); d.cuDevicePrimaryCtxRelease_v2(dev)' ; then
+    warn "CUDA memory probe unavailable; the native memory check is unchanged"
+  fi
+fi
+log "Host memory (GiB): $(awk '/^MemFree:|^MemAvailable:|^Cached:/ {printf \"%s %.1f \", $1, $2/1048576}' /proc/meminfo)"
 avail_gb=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo)   # not free(1): its row labels are translated
 if (( avail_gb >= need_gib )); then
   log "Arguments OK, port $PORT free, ${avail_gb} GiB memory available (this window needs ~$need_gib at start)"
@@ -243,7 +281,7 @@ fail() {
 }
 start=$SECONDS
 next_beat=15
-until curl -sf --max-time 5 "$URL/health" >/dev/null 2>&1; do
+until api_curl -sf --max-time 5 "$URL/health" >/dev/null 2>&1; do
   running || fail "the server exited (code $(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME")) before it was ready"
   (( SECONDS - start < WAIT_TIMEOUT )) || fail "not ready after ${WAIT_TIMEOUT}s; it is still running: docker logs -f $CONTAINER_NAME"
   a=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
@@ -264,10 +302,10 @@ log "Server answered after ${LOADED_S}s"
 
 step 5 "Smoke test: one chat completion"
 SERVED=$(served_name || echo "$SERVED_NAME")
-# the model reasons first even at its lowest effort, so the smoke test gives it room and accepts reasoning or content
-body="{\"model\": \"$SERVED\", \"max_tokens\": 256, \"temperature\": 0, \"chat_template_kwargs\": {\"reasoning_effort\": \"none\"}, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with OK.\"}]}"
-if smoke=$(curl -s --max-time 180 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
-           python3 -c 'import json,sys; r = json.load(sys.stdin); m = r["choices"][0]["message"]; c = (m.get("content") or m.get("reasoning") or m.get("reasoning_content") or "").strip(); assert c; print(repr(c[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
+# Inkling can reason at its lowest effort: leave room for a visible answer.
+body="{\"model\": \"$SERVED\", \"max_tokens\": 1024, \"temperature\": 0, \"chat_template_kwargs\": {\"reasoning_effort\": \"none\"}, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with OK.\"}]}"
+if smoke=$(api_curl -s --max-time 180 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
+           python3 -c 'import json,sys; r = json.load(sys.stdin); m = r["choices"][0]["message"]; c = (m.get("content") or "").strip(); assert c; print(repr(c[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
   log "OK: $smoke"
 else
   fail "the smoke test request failed; the server is still running"
@@ -275,7 +313,7 @@ fi
 if [[ "$RERISKED" == 1 ]]; then
   # the Derisked kit's readiness: a real completion with text in both the reasoning and the content fields
   body="{\"model\": \"$SERVED\", \"max_tokens\": 2048, \"temperature\": 0, \"messages\": [{\"role\": \"user\", \"content\": \"What is 17 + 25? Answer in one sentence.\"}]}"
-  if ready=$(curl -s --max-time 600 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
+  if ready=$(api_curl -s --max-time 600 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
              python3 -c 'import json,sys; m = json.load(sys.stdin)["choices"][0]["message"]; r = (m.get("reasoning") or "").strip(); c = (m.get("content") or "").strip(); assert r and c; print(len(r), "reasoning chars,", repr(c[:60]))' 2>/dev/null); then
     log "Derisked readiness OK (reasoning and content): $ready"
   else
@@ -296,3 +334,29 @@ cat <<EOF
     Stop     ./stop.sh
 
 EOF
+
+# Optional per-release validation, after the visible-answer smoke test. Run on a dedicated endpoint;
+# this makes no generated tool calls and executes candidate code only in the opt-in full suite.
+if [[ "$VALIDATE_ON_START" != 0 ]]; then
+  revision="${UNBOUND_RESOLVED_REV:-${HF_REVISION:-local}}"
+  patchhash="$(image_hash)"
+  imageid="$(docker image inspect -f '{{.Id}}' "$IMAGE")"
+  # Hash effective settings without logging credentials. Never include the API key.
+  profilehash="$(printf '%s\0' "$revision" "$patchhash" "$imageid" "$VALIDATE_ON_START" "$KV_DTYPE" "$DRAFTER" "$SHARED_KV" "${SERVE_ARGS[@]}" "${USER_ARGS[@]}" "${ENV_ARGS[@]}" | sha256sum | cut -c1-16)"
+  report="$STATE_DIR/validation/$profilehash.json"
+  mkdir -p "$STATE_DIR/validation"
+  if [[ -f "$report" ]] && python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("status") != "PASS")' "$report"; then
+    log "Validation already passed for this revision/engine/config: $report"
+  else
+    log "Running $VALIDATE_ON_START validation; report: $report"
+    validation_args=(); [[ "$VISION" == 1 ]] || validation_args+=(--skip-vision)
+    if API_URL="$URL" API_KEY="${API_KEY:-${TENSORFOLD_API_KEY:-}}" python3 tools/validate.py \
+        --profile "$VALIDATE_ON_START" --revision "$revision" --patch-hash "$patchhash" \
+        --image-id "$imageid" --output "$report" "${validation_args[@]}"; then
+      log "Validation PASS: $report"
+    else
+      warn "validation did not pass; see $report. Server remains running; model snapshot is not automatically rolled back."
+      [[ "$VALIDATION_REQUIRED" == 0 ]] || exit 1
+    fi
+  fi
+fi

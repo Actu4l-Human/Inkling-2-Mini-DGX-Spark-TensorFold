@@ -108,10 +108,16 @@ VISION="${VISION:-1}"
 VISION_URLS="${VISION_URLS:-0}"
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-}"
 VISION_IMAGE_TOKENS="${VISION_IMAGE_TOKENS:-}"
-# Server CLI effort: low, medium, high, xhigh. The chat template accepts other values per request.
-# Unbound uses high by default; stock/Derisked retain the engine default unless overridden.
+# Patch 0041: active named efforts or numeric 0..0.99. Unbound defaults to low.
 THINKING="${THINKING:-1}"
 REASONING_EFFORT="${REASONING_EFFORT:-}"
+# Patch 0041: numeric effort and a marker-aware reasoning cap. 0 is no server default cap.
+THINKING_BUDGET="${THINKING_BUDGET:-0}"
+# Target only checkpoint file pages, never global drop_caches. Advisory CUDA probe follows.
+export RECLAIM_CHECKPOINT_CACHE="${RECLAIM_CHECKPOINT_CACHE:-1}"
+CUDA_PREFLIGHT="${CUDA_PREFLIGHT:-1}"
+VALIDATE_ON_START="${VALIDATE_ON_START:-0}"  # 0, quick or full; templates opt in to quick
+VALIDATION_REQUIRED="${VALIDATION_REQUIRED:-0}" # a failure exits nonzero but leaves the server available for diagnosis
 # generation_config.json: do_sample, temperature 1.0; the card names no top_p or top_k.
 TEMPERATURE="${TEMPERATURE:-1.0}"
 TOP_P="${TOP_P:-1.0}"

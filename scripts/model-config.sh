@@ -33,8 +33,8 @@ case "$MODEL_VARIANT" in
     HF_REVISION="${HF_REVISION:-main}"
     MODEL_FETCH="${MODEL_FETCH:-1}"
     UNBOUND_IMPORT_DIR="${UNBOUND_IMPORT_DIR:-$HOME/models/hf/Inkling-2-Mini-Unbound-V3}"
-    # The current CLI accepts named efforts; numeric 0.9 is rejected.
-    REASONING_EFFORT="${REASONING_EFFORT:-high}"
+    # Low is the measured fast agent baseline; request-level effort may override it.
+    REASONING_EFFORT="${REASONING_EFFORT:-low}"
     TEMPERATURE="${TEMPERATURE:-0.6}"
     ;;
   *)
