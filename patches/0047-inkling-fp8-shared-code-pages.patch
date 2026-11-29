@@ -1,0 +1,220 @@
+diff --git a/zig/src/families/inkling2/mini_pages.zig b/zig/src/families/inkling2/mini_pages.zig
+--- a/zig/src/families/inkling2/mini_pages.zig
++++ b/zig/src/families/inkling2/mini_pages.zig
+@@ -13,20 +13,28 @@
+ pub const row_bytes = 2 * 128;
+ 
+ /// A slot's window, in positions, rounded up so each plane is whole pages (up to 4 MiB pages).
+-pub fn alignContext(context: usize) usize {
+-    return std.mem.alignForward(usize, context, (4 << 20) / row_bytes);
+-}
++pub fn alignContext(context: usize) usize {
++    return alignContextFor(context, row_bytes);
++}
++
++/// FP8 code planes still use the same token-contiguous addressing, with a
++/// different physical page quantum. Scales are separate dense arrays.
++pub fn alignContextFor(context: usize, bytes: usize) usize {
++    std.debug.assert(bytes == 128 or bytes == row_bytes);
++    return std.mem.alignForward(usize, context, (4 << 20) / bytes);
++}
+ 
+ pub const Geometry = struct {
+     visits: usize, // whole-cache visits (Mini: 8)
+     slots: usize,
+     heads: usize, // key heads (Mini: 8)
+     ring: usize, // positions a plane holds
+-    page_bytes: usize,
+-
+-    pub fn pagesPerPlane(g: Geometry) usize {
+-        return g.ring * row_bytes / g.page_bytes;
+-    }
++    page_bytes: usize,
++    row_size: usize = row_bytes,
++
++    pub fn pagesPerPlane(g: Geometry) usize {
++        return g.ring * g.row_size / g.page_bytes;
++    }
+ 
+     /// Planes of one slot: each visit's K and V for every key head.
+     pub fn slotPlanes(g: Geometry) usize {
+@@ -38,7 +46,7 @@
+     }
+ 
+     pub fn rowsPerPage(g: Geometry) usize {
+-        return g.page_bytes / row_bytes;
++        return g.page_bytes / g.row_size;
+     }
+ 
+     pub fn pagesFor(g: Geometry, rows: usize) usize {
+@@ -161,13 +169,18 @@
+     stats: struct { ns: [3]u64 = @splat(0), calls: [3]u64 = @splat(0), fresh: u64 = 0, copies: u64 = 0, released: u64 = 0, drains: u64 = 0 } = .{},
+ 
+     /// Reserve every plane's addresses and map the zero page under each of its pages.
+-    pub fn open(a: A, d: *const cuda.Driver, device: cuda.abi.Device, visits: usize, slots: usize, heads: usize, ring: usize) !*Pages {
++    pub fn open(a: A, d: *const cuda.Driver, device: cuda.abi.Device, visits: usize, slots: usize, heads: usize, ring: usize) !*Pages {
++        return openWithRowBytes(a, d, device, visits, slots, heads, ring, row_bytes);
++    }
++
++    pub fn openWithRowBytes(a: A, d: *const cuda.Driver, device: cuda.abi.Device, visits: usize, slots: usize, heads: usize, ring: usize, bytes: usize) !*Pages {
++        if (bytes != 128 and bytes != row_bytes) return error.Inkling2PagesUnaligned;
+         const p = try a.create(Pages);
+         errdefer a.destroy(p);
+         var vmm = try cuda.arena.Vmm.load(d, device);
+         errdefer vmm.close();
+-        const g: Geometry = .{ .visits = visits, .slots = slots, .heads = heads, .ring = ring, .page_bytes = vmm.granularity };
+-        if (ring * row_bytes % g.page_bytes != 0) return error.Inkling2PagesUnaligned;
++        const g: Geometry = .{ .visits = visits, .slots = slots, .heads = heads, .ring = ring, .page_bytes = vmm.granularity, .row_size = bytes };
++        if (g.page_bytes % bytes != 0 or ring * bytes % g.page_bytes != 0) return error.Inkling2PagesUnaligned;
+         const mapped = try a.alloc(?*Page, g.planes() * g.pagesPerPlane());
+         errdefer a.free(mapped);
+         @memset(mapped, null);
+@@ -596,7 +609,20 @@
+     }
+ };
+ 
+-test "shared KV pages: a failed kept-page allocation at release leaves the zero page mapped, not a hole" {
++test "FP8 code pages halve bytes at aligned widths without changing plane order" {
++    const t = std.testing;
++    const ring = alignContextFor(262144 + 1032, 128);
++    const g: Geometry = .{ .visits = 8, .slots = 8, .heads = 8, .ring = ring, .page_bytes = 2 << 20, .row_size = 128 };
++    try t.expectEqual(@as(usize, 16384), g.rowsPerPage());
++    try t.expectEqual(@as(usize, 0), ring % g.rowsPerPage());
++    try t.expectEqual(@as(usize, 128 * (2 << 20)), g.bytesAt(16384));
++    try t.expectEqual(@as(usize, 2 * 128 * (2 << 20)), g.bytesAt(16385));
++    var bf16 = g;
++    bf16.row_size = row_bytes;
++    try t.expectEqual(2 * g.bytesAt(ring), bf16.bytesAt(ring));
++}
++
++test "shared KV pages: a failed kept-page allocation at release leaves the zero page mapped, not a hole" {
+     const a = std.testing.allocator;
+     var d: cuda.Driver = undefined;
+     const p = try FakeVmm.open(a, &d);
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -302,5 +302,8 @@
+         const v = &m.w.plan.visits;
+         const caches = v.count(.sliding) * m.sliding.ring + if (m.shared_kv) 0 else v.count(.full) * m.full.ring;
+         const per: usize = if (m.kv8) kvw + 4 * @as(usize, t.local.kv) else kvw * 2; // a position's K (or V) bytes
+-        return caches * per * 2 + 2 * v.count(.conv) * 3 * (2 * kvw + 2 * @as(usize, t.hidden)) * 4;
++        // FP8 shared code pages are leased, but full per-head scales stay in
++        // dense per-slot buffers and must remain in the fixed memory estimate.
++        const dense_scales = if (m.shared_kv and m.kv8) v.count(.full) * m.full.ring * @as(usize, t.local.kv) * 4 * 2 else 0;
++        return caches * per * 2 + dense_scales + 2 * v.count(.conv) * 3 * (2 * kvw + 2 * @as(usize, t.hidden)) * 4;
+     }
+@@ -338,19 +338,23 @@
+         const kvw: usize = @as(usize, t.local.kv) * t.local.dim;
+         var widths: usize = 0; // fp32 columns of every site of every visit
+         if (m.shared_kv) {
+-            if (m.kv8) return error.Inkling2SharedKvFp8;
+-            if (@as(usize, t.local.dim) * 2 != mini_pages.row_bytes) return error.Inkling2PagesUnaligned;
+-            if (m.planned == null) m.pages = try mini_pages.Pages.open(m.gpa, m.d, m.device, m.w.plan.visits.count(.full), m.slots, t.local.kv, m.full.ring);
++            if (m.kv8 and !@import("mini_perf.zig").enabled("TF_INKLING2_PERF_FP8_PAGES")) return error.Inkling2SharedKvFp8;
++            if (@as(usize, t.local.dim) != 128) return error.Inkling2PagesUnaligned;
++            const bytes: usize = if (m.kv8) 128 else mini_pages.row_bytes;
++            if (m.planned == null) m.pages = try mini_pages.Pages.openWithRowBytes(m.gpa, m.d, m.device, m.w.plan.visits.count(.full), m.slots, t.local.kv, m.full.ring, bytes);
+         }
+         var fulls: usize = 0;
+         for (m.w.plan.visits.slice(), 0..) |step, i| {
+             const full = step.of(.full) != null;
+             const len: usize = if (full) m.full.ring else m.sliding.ring;
+             defer fulls += @intFromBool(full);
+             for (0..2) |side| {
+                 if (full and m.shared_kv) {
+-                    m.kv[side][i] = if (m.pages) |p| p.base(fulls, side) else 0;
+-                    continue;
++                    m.kv[side][i] = if (m.pages) |p| p.base(fulls, side) else 0;
++                    // Dense scales preserve the kernels' original [slot][head][ring] layout.
++                    // alloc() counts them in the plan as well as the real allocation.
++                    if (m.kv8) m.kvs[side][i] = try m.alloc(m.slots * len * @as(usize, t.local.kv) * 4);
++                    continue;
+                 }
+                 m.kv[side][i] = try m.alloc(m.slots * len * kvw * @as(usize, if (m.kv8) 1 else 2));
+                 if (m.kv8) m.kvs[side][i] = try m.alloc(m.slots * len * @as(usize, t.local.kv) * 4);
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -92,8 +92,8 @@
+ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
+     try refuse(kernels, o);
+     const shared_kv = sharedKvOn();
+-    if (shared_kv and o.kv8) return error.Inkling2SharedKvFp8;
+-    const context = if (shared_kv) mini_pages.alignContext(try be.capacity(o.context)) else try be.capacity(o.context);
++    if (shared_kv and o.kv8 and !@import("mini_perf.zig").enabled("TF_INKLING2_PERF_FP8_PAGES")) return error.Inkling2SharedKvFp8;
++    const context = if (shared_kv) mini_pages.alignContextFor(try be.capacity(o.context), if (o.kv8) 128 else mini_pages.row_bytes) else try be.capacity(o.context);
+     const own = try gpa.create(Owned);
+     errdefer gpa.destroy(own);
+     own.gpa = gpa;
+@@ -229,7 +229,7 @@
+ /// A request or load this engine refuses, in words; null: none of its own.
+ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+     return switch (err) {
+-        error.Inkling2SharedKvFp8 => "TF_INKLING2_SHARED_KV=1 pages bf16 whole caches only: serve with --kv-cache bf16, or unset TF_INKLING2_SHARED_KV",
++        error.Inkling2SharedKvFp8 => "FP8 shared KV is experimental: requires TF_INKLING2_PERF_FP8_PAGES=1; otherwise use bf16 shared or fixed FP8",
+         error.Inkling2PagesUnaligned => "TF_INKLING2_SHARED_KV=1: this GPU's VMM page size does not divide a cache plane",
+         error.Inkling2MiniLoopsFixed => "--loops: Inkling 2 Mini runs the passes its loop_config names (3 over layers 6 to 17); serve without --loops",
+         error.Inkling2MiniImages => "images: serve with --vision to enable Inkling 2 Mini's vision tower, or send text parts only",
+diff --git a/zig/src/families/inkling2/mini_snap.zig b/zig/src/families/inkling2/mini_snap.zig
+--- a/zig/src/families/inkling2/mini_snap.zig
++++ b/zig/src/families/inkling2/mini_snap.zig
+@@ -8,8 +8,9 @@
+ /// A kept state: the copied rows and conv states in `buf`, in `each`'s order.
+ pub const Saved = struct {
+     at: u32,
+-    visits: u32, // the plan's visit count it was made under (a state never crosses plans)
+-    buf: cuda.DeviceBuffer,
++    visits: u32, // the plan's visit count it was made under (a state never crosses plans)
++    kv8: bool = false, // distinguish FP8 scale-bearing snapshots from BF16
++    buf: cuda.DeviceBuffer,
+     pages: ?mini_pages.Snapshot = null, // shared KV: the whole caches' pages through `at`, held by reference
+ };
+ 
+@@ -41,14 +42,24 @@
+         // shared KV: a whole cache's whole pages stay shared (Saved.pages); only its partly filled last page's rows copy
+         const from = if (!full) at - tail(m.c.window, at) else if (m.shared_kv) m.pageStart(at) else 0;
+         for (0..2) |side| for (0..kvh) |h| {
+-            const base = m.kv[side][v] + ((slot * kvh + h) * len) * rb;
+-            var p = from;
++            const base = m.kv[side][v] + ((slot * kvh + h) * len) * rb;
++            // For a shared FP8 full plane, code pages can be held by
++            // reference but scales are dense and private to a physical slot.
++            // Snapshot ALL valid prefix scales, including those whose codes
++            // are shared. The copies and page charges are counted by bytes().
++            const separate_scales = full and m.shared_kv and m.kv8;
++            if (separate_scales and at != 0) {
++                const sb = m.kvs[side][v] + (slot * kvh + h) * len * 4;
++                try f(ctx, sb, off, at * 4);
++                off += at * 4;
++            }
++            var p = from;
+             while (p < at) {
+                 const row = p % len;
+                 const run = @min(at - p, len - row);
+                 try f(ctx, base + row * rb, off, run * rb);
+                 off += run * rb;
+-                if (m.kv8) { // the run's scales: an fp32 a position, [slots][kv][len] as the codes
++                if (m.kv8 and !separate_scales) { // fixed/sliding FP8: copy the scales alongside the code run
+                     const sb = m.kvs[side][v] + ((slot * kvh + h) * len + row) * 4;
+                     try f(ctx, sb, off, run * 4);
+                     off += run * 4;
+@@ -108,16 +119,16 @@
+     if (at == 0 or at > m.context) return error.NotAtMark;
+     const k = try gpa.create(Saved);
+     errdefer gpa.destroy(k);
+-    k.* = .{ .at = at, .visits = @intCast(m.w.plan.visits.len), .buf = try cuda.DeviceBuffer.alloc(m.d, @max(bytes(m, at) - m.pageBytes(at), 256)) };
++    k.* = .{ .at = at, .visits = @intCast(m.w.plan.visits.len), .kv8 = m.kv8, .buf = try cuda.DeviceBuffer.alloc(m.d, @max(bytes(m, at) - m.pageBytes(at), 256)) };
+     errdefer k.buf.free();
+     try each(m, slot, at, Copy{ .m = m, .s = s, .buf = k.buf.ptr, .out = true }, Copy.copy);
+     if (m.pages) |p| k.pages = try p.snapshot(slot, at);
+     return k;
+ }
+ 
+ /// Make `slot` hold `k`'s state, queued on `s` before the next chunk; a state of another plan is refused.
+ pub fn restore(m: *const mm.Model, s: cuda.Stream, slot: usize, k: *const Saved) !void {
+-    if (k.visits != m.w.plan.visits.len) return error.Inkling2StateOfAnotherPlan;
++    if (k.visits != m.w.plan.visits.len or k.kv8 != m.kv8) return error.Inkling2StateOfAnotherPlan;
+     if (k.at > m.context) return error.PastContext;
+     if (m.pages) |p| {
+         const pages = if (k.pages) |*sp| sp else return error.Inkling2StateOfAnotherPlan;
