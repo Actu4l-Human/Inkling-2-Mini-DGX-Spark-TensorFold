@@ -934,10 +934,10 @@ diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkli
          if (masked) for (got[0..total]) |t| if (t >= x.vocab()) return error.NoAllowedToken; // a grammar row with no usable score
          at = 0;
 -        for (windows, out) |w, o| {
-+        for (windows, out, 0..) |w, o, i| {
++        for (windows, out, 0..) |w, o, window_idx| {
              const l = x.lanes.getPtr(w.stream).?;
              const n = l.rows.items.len;
-+            if (blocks[i]) |laws| try x.blockVerify(w, l, laws, at, got[at..][0..n]);
++            if (blocks[window_idx]) |laws| try x.blockVerify(w, l, laws, at, got[at..][0..n]);
              @memcpy(o.sampled[0..n], got[at..][0..n]);
              @memcpy(o.drafts[0 .. n - 1], l.rows.items[1..]);
              if (w.stream.logprobs) |k| if (o.rows.len >= n) {
