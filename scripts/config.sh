@@ -16,6 +16,15 @@ if [[ -f .env ]]; then
 fi
 unset _line _key _value
 
+# The runner uses "stock" as a recipe-side override of any inherited FCFS
+# setting (including .env). TensorFold's serve CLI only accepts "fcfs" or
+# an absent policy, so normalize AFTER reading .env and before forwarding.
+case "${TENSORFOLD_PREFILL_POLICY:-}" in
+  ""|stock) unset TENSORFOLD_PREFILL_POLICY ;;
+  fcfs) export TENSORFOLD_PREFILL_POLICY ;;
+  *) echo "TENSORFOLD_PREFILL_POLICY must be fcfs, stock (recipe default), or unset" >&2; exit 1 ;;
+esac
+
 # Select a checkpoint before resolving the remaining server settings.
 source "$(dirname "${BASH_SOURCE[0]}")/model-config.sh"
 SHARD_NAME="model-00001-of-00001.safetensors"

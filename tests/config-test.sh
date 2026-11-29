@@ -136,3 +136,33 @@ out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" v3-d
 out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" v3-dflash-bv-full --plan)
 [[ "$out" == *"Drafter=dflash2 top_k=0"* && "$out" == *"TF_INKLING2_DFLASH2_BV_FULL"* ]]
 echo "PASS: v3 compatibility isolation, prefill/decode profiles, BV and scratch guards"
+
+# TensorFold's CLI rejects literal "stock". The sentinel must override .env
+# but be removed from the exported environment before Docker launch.
+rm -f .env
+env -i PATH="$PATH" HOME="$tmp/home" TENSORFOLD_PREFILL_POLICY=stock bash -eu -c '
+  source "$1"
+  [[ ! -v TENSORFOLD_PREFILL_POLICY ]]
+' _ "$cfg"
+printf '%s\n' 'TENSORFOLD_PREFILL_POLICY=fcfs' 'TENSORFOLD_PREFILL_TOKENS=4096' > .env
+env -i PATH="$PATH" HOME="$tmp/home" TENSORFOLD_PREFILL_POLICY=stock TENSORFOLD_PREFILL_TOKENS=2048 bash -eu -c '
+  source "$1"
+  [[ ! -v TENSORFOLD_PREFILL_POLICY && "$TENSORFOLD_PREFILL_TOKENS" == 2048 ]]
+' _ "$cfg"
+env -i PATH="$PATH" HOME="$tmp/home" bash -eu -c '
+  source "$1"
+  [[ "$TENSORFOLD_PREFILL_POLICY" == fcfs && "$TENSORFOLD_PREFILL_TOKENS" == 4096 ]]
+' _ "$cfg"
+env -i PATH="$PATH" HOME="$tmp/home" TENSORFOLD_PREFILL_POLICY=fcfs TENSORFOLD_PREFILL_TOKENS=1024 bash -eu -c '
+  source "$1"
+  [[ "$TENSORFOLD_PREFILL_POLICY" == fcfs && "$TENSORFOLD_PREFILL_TOKENS" == 1024 ]]
+' _ "$cfg"
+env -i PATH="$PATH" HOME="$tmp/home" TENSORFOLD_PREFILL_POLICY= bash -eu -c '
+  source "$1"
+  [[ ! -v TENSORFOLD_PREFILL_POLICY ]]
+' _ "$cfg"
+if env -i PATH="$PATH" HOME="$tmp/home" TENSORFOLD_PREFILL_POLICY=invalid bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
+  echo "Invalid prefill policy accepted" >&2; exit 1
+fi
+rm -f .env
+echo "PASS: stock prefill sentinel normalized after .env, FCFS preserved, invalid policy rejected"

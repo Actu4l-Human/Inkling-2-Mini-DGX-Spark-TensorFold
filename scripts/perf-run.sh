@@ -17,6 +17,8 @@ export TEMPERATURE=0.6 TOP_P=1.0 TOP_K=0 TF_REASONING_FIELD=both TF_TOOL_CALL_GU
 export TF_INKLING2_DRAFT_KEEP=1 TF_INKLING2_DRAFT_STASH_MIB=512 TF_INKLING2_DRAFT_PAGES=1
 export TENSORFOLD_PREFILL_SHORT_ROWS=1024 TENSORFOLD_PREFILL_SHORT_BURST=2
 # Reset scheduler state across every experiment, including shell/.env carryover.
+# stock is a recipe sentinel: config.sh consumes it after loading .env,
+# leaving the engine's default prefill policy UNSET (not the string stock).
 export TENSORFOLD_PREFILL_POLICY=stock TENSORFOLD_PREFILL_TOKENS=2048
 export TENSORFOLD_MEMORY_RESERVE_GIB=12 MEM_FLOOR_GIB=12 MEM_CHECK=1
 export TF_INKLING2_ATTN_FP8=1 TF_INKLING2_PREFILL_TC=1 TF_INKLING2_ATTN_FP8_TC=1
