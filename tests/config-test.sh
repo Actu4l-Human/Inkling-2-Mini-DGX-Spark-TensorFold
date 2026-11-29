@@ -80,7 +80,8 @@ echo 'PASS: PR #2 profiles, hybrid wiring, paging validation and memory estimati
 
 env -i PATH="$PATH" HOME="$tmp/home" bash -eu -c '
   source "$1"
-  [[ "$REASONING_EFFORT" == 0.20 && "$THINKING_BUDGET" == 0 ]]
+  [[ "$REASONING_EFFORT" == 0.20 && "$THINKING_BUDGET" == 1024 ]]
+  [[ "$HF_REVISION" == 14d5c3e1ced6140d2f150feb74e4c60f65be7bf5 ]]
   [[ "$RECLAIM_CHECKPOINT_CACHE" == 1 && "$CUDA_PREFLIGHT" == 1 && "$VALIDATE_ON_START" == quick ]]
 ' _ "$cfg"
 python3 "$root/tests/tooling-test.py"
