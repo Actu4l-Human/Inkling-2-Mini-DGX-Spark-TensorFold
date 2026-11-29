@@ -1,0 +1,83 @@
+diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling2/mini_visit.zig
+--- a/zig/src/families/inkling2/mini_visit.zig
++++ b/zig/src/families/inkling2/mini_visit.zig
+@@ -494,39 +494,46 @@
+         L.experts.format == .nvfp4 and h % 64 == 0 and inter % 64 == 0;
+ }
+ 
+-fn moe(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const wts.Layer) !void {
+-    const t = m.c;
+-    const h: usize = t.hidden;
+-    const n = r.n;
+-    const pairs = n * t.topk;
+-    if (!r.prompt and t.experts <= 256 and t.topk <= 32 and ops.routeFused()) {
+-        try ops.route(&k.ops, s, m.s.xm, L.router, m.s.scores, L.router_bias, m.s.pick, m.s.rw, m.s.route_done, n, t.experts, h, t.topk, t.route_scale);
+-    } else {
+-        try ops.rowdot(&k.ops, s, m.s.xm, L.router, m.s.scores, n, t.experts, h, false, true);
+-        try ops.topk(&k.ops, s, m.s.scores, L.router_bias, m.s.pick, m.s.rw, n, t.experts, t.topk, t.route_scale);
+-    }
+-    const wide_nv = wideNvTc(r, L, h, t.expert_inter);
+-    const expert_prompt = r.prompt or wide_nv;
+-    const tile: usize = if (expert_prompt) cuda.experts.promptTile(L.experts.format) else 16;
+-    const items = cuda.grouped.maxItems(pairs, t.experts, tile);
+-    try k.router.route(s, m.s.pick, pairs, t.experts, tile, m.s.plan);
+-    const gx = k.experts();
+-    const up_in: cuda.experts.Rows = .{ .x = m.s.xm, .stride = h, .slots = t.topk };
+-    const down_in: cuda.experts.Rows = .{ .x = m.s.act, .stride = t.expert_inter };
+-    if (expert_prompt) {
+-        if ((wide_nv or cuda.experts_mx.prefillTcMode() != 0) and L.experts.format == .nvfp4 and h % 64 == 0 and t.expert_inter % 64 == 0) {
+-            try k.nv.quantX(s, m.s.xm, h, n, h, m.s.x_tc_codes, m.s.x_tc_scales);
+-            if (cuda.experts_mx.prefillTcFusedQ()) {
+-                const act_codes = m.s.act;
+-                const act_scales = m.s.act + std.mem.alignForward(usize, pairs * (t.expert_inter / 2), 256);
+-                try k.nv.softcap.runTcQQ(s, m.s.x_tc_codes, m.s.x_tc_scales, h, t.topk, L.experts, m.s.plan, act_codes, act_scales, items, -1);
+-                try k.nv.runPromptTc(s, .down_bf16, act_codes, act_scales, t.expert_inter, 0, L.experts, m.s.plan, m.s.y, items, -1);
+-            } else {
+-                try k.nv.runPromptTc(s, .up, m.s.x_tc_codes, m.s.x_tc_scales, h, t.topk, L.experts, m.s.plan, m.s.act, items, -1);
+-                try k.nv.quantX(s, m.s.act, t.expert_inter, pairs, t.expert_inter, m.s.x_tc_codes, m.s.x_tc_scales);
+-                try k.nv.runPromptTc(s, .down_bf16, m.s.x_tc_codes, m.s.x_tc_scales, t.expert_inter, 0, L.experts, m.s.plan, m.s.y, items, -1);
+-            }
+-        } else if (cuda.experts_mx.prefillTcMode() != 0 and L.experts.format == .mxfp8 and h % 32 == 0 and t.expert_inter % 32 == 0) {
++fn wideMxTc(r: *const Rows, L: *const wts.Layer, h: usize, inter: usize) bool {
++    const min_rows = wideTcRows("TF_INKLING2_PERF_MXFP8_TC_MIN_ROWS");
++    return !r.prompt and min_rows != 0 and r.n >= min_rows and
++        L.experts.format == .mxfp8 and h % 32 == 0 and inter % 32 == 0;
++}
++
++fn moe(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const wts.Layer) !void {
++    const t = m.c;
++    const h: usize = t.hidden;
++    const n = r.n;
++    const pairs = n * t.topk;
++    if (!r.prompt and t.experts <= 256 and t.topk <= 32 and ops.routeFused()) {
++        try ops.route(&k.ops, s, m.s.xm, L.router, m.s.scores, L.router_bias, m.s.pick, m.s.rw, m.s.route_done, n, t.experts, h, t.topk, t.route_scale);
++    } else {
++        try ops.rowdot(&k.ops, s, m.s.xm, L.router, m.s.scores, n, t.experts, h, false, true);
++        try ops.topk(&k.ops, s, m.s.scores, L.router_bias, m.s.pick, m.s.rw, n, t.experts, t.topk, t.route_scale);
++    }
++    const wide_nv = wideNvTc(r, L, h, t.expert_inter);
++    const wide_mx = wideMxTc(r, L, h, t.expert_inter);
++    const expert_prompt = r.prompt or wide_nv or wide_mx;
++    const tile: usize = if (expert_prompt) cuda.experts.promptTile(L.experts.format) else 16;
++    const items = cuda.grouped.maxItems(pairs, t.experts, tile);
++    try k.router.route(s, m.s.pick, pairs, t.experts, tile, m.s.plan);
++    const gx = k.experts();
++    const up_in: cuda.experts.Rows = .{ .x = m.s.xm, .stride = h, .slots = t.topk };
++    const down_in: cuda.experts.Rows = .{ .x = m.s.act, .stride = t.expert_inter };
++    if (expert_prompt) {
++        if ((wide_nv or cuda.experts_mx.prefillTcMode() != 0) and L.experts.format == .nvfp4 and h % 64 == 0 and t.expert_inter % 64 == 0) {
++            try k.nv.quantX(s, m.s.xm, h, n, h, m.s.x_tc_codes, m.s.x_tc_scales);
++            if (cuda.experts_mx.prefillTcFusedQ()) {
++                const act_codes = m.s.act;
++                const act_scales = m.s.act + std.mem.alignForward(usize, pairs * (t.expert_inter / 2), 256);
++                try k.nv.softcap.runTcQQ(s, m.s.x_tc_codes, m.s.x_tc_scales, h, t.topk, L.experts, m.s.plan, act_codes, act_scales, items, -1);
++                try k.nv.runPromptTc(s, .down_bf16, act_codes, act_scales, t.expert_inter, 0, L.experts, m.s.plan, m.s.y, items, -1);
++            } else {
++                try k.nv.runPromptTc(s, .up, m.s.x_tc_codes, m.s.x_tc_scales, h, t.topk, L.experts, m.s.plan, m.s.act, items, -1);
++                try k.nv.quantX(s, m.s.act, t.expert_inter, pairs, t.expert_inter, m.s.x_tc_codes, m.s.x_tc_scales);
++                try k.nv.runPromptTc(s, .down_bf16, m.s.x_tc_codes, m.s.x_tc_scales, t.expert_inter, 0, L.experts, m.s.plan, m.s.y, items, -1);
++            }
++        } else if ((wide_mx or cuda.experts_mx.prefillTcMode() != 0) and L.experts.format == .mxfp8 and h % 32 == 0 and t.expert_inter % 32 == 0) {
+             try k.mx.quantX(s, m.s.xm, h, n, h, m.s.x_tc_codes, m.s.x_tc_scales);
+             if (cuda.experts_mx.prefillTcFusedQ()) {
+                 const act_codes = m.s.act;
