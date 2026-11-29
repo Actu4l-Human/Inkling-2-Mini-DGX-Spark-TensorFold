@@ -1,0 +1,153 @@
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -531,7 +531,49 @@
+     state[2 * C + c] = last ? h2 : input(end - 1);
+ }
+ 
+-// A conv site of every slot: slot 0's state, its C, and byte offsets of its rows in a hist and in a slot's backup.
++// Fuse the weighted expert output with the static MLP convolution. The
++// intermediate BF16 rounding, slot-order FMAs, and rollback history match
++// the original tf_moe_combine followed by tf_ink2_conv (mode 2).
++extern "C" __global__ void __launch_bounds__(128)
++tf_ink2_moe_conv(const ConvArgs a, const float* __restrict__ weights, int slots) {
++    const int c = blockIdx.x * blockDim.x + threadIdx.x;
++    const int C = a.C, r0 = blockIdx.z * 32;
++    const int4 sg = a.segs ? a.segs[blockIdx.y] : make_int4(0, a.rows, 0, 0);
++    if (c >= C || r0 >= sg.y) return;
++    float* state = a.state + sg.z * a.state_stride;
++    const auto input = [&](int t) {
++        float acc = 0.f;
++        for (int k = 0; k < slots; ++k) {
++            const size_t at = (static_cast<size_t>(t) * slots + k) * C + c;
++            const float y = a.x_bf16 ? bf(static_cast<const uint16_t*>(a.x)[at])
++                                     : static_cast<const float*>(a.x)[at];
++            acc = __fmaf_rn(weights[static_cast<size_t>(t) * slots + k], y, acc);
++        }
++        return bfr(acc);
++    };
++    const int t0 = sg.x + r0, t1 = sg.x + min(sg.y, r0 + 32), end = sg.x + sg.y;
++    float h0 = r0 == 0 ? state[c] : input(t0 - 3), h1 = r0 == 0 ? state[C + c] : input(t0 - 2);
++    float h2 = r0 == 0 ? state[2 * C + c] : input(t0 - 1);
++    const uint16_t* w = a.w + static_cast<size_t>(c) * kConvTaps;
++    for (int t = t0; t < t1; ++t) {
++        const size_t at = static_cast<size_t>(t) * C + c;
++        const float x = input(t);
++        if (a.hist) a.hist[at] = x;
++        float y = bf(w[0]) * h0 + bf(w[1]) * h1;
++        y += bf(w[2]) * h2;
++        y += bf(w[3]) * x;
++        y = (y + x) / 2.2360679774997896f;
++        a.out[at] = tobf(a.resid[at] + bfr(y));
++        h0 = h1; h1 = h2; h2 = x;
++    }
++    if (r0 != 0) return;
++    const bool last = t1 == end;
++    state[c] = last ? h0 : input(end - 3);
++    state[C + c] = last ? h1 : input(end - 2);
++    state[2 * C + c] = last ? h2 : input(end - 1);
++}
++
++// A conv site of every slot: slot 0's state, its C, and byte offsets of its rows in a hist and in a slot's backup.
+ struct RewindSite {
+     float* state;
+     long long hist, backup;
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -70,7 +70,8 @@
+     topk: cuda.Function,
+     topk_warp: cuda.Function,
+     gateup: cuda.Function,
+-    conv: cuda.Function,
++    conv: cuda.Function,
++    moe_conv: cuda.Function,
+     softcap: cuda.Function,
+     top1: cuda.Function,
+     tobf: cuda.Function,
+@@ -99,7 +100,8 @@
+             .topk = try mod.function("tf_ink2_topk"),
+             .topk_warp = try mod.function("tf_ink2_topk_warp"),
+             .gateup = try mod.function("tf_ink2_gateup"),
+-            .conv = try mod.function("tf_ink2_conv"),
++            .conv = try mod.function("tf_ink2_conv"),
++            .moe_conv = try mod.function("tf_ink2_moe_conv"),
+             .softcap = try mod.function("tf_ink2_softcap"),
+             .top1 = try mod.function("tf_ink2_top1"),
+             .tobf = try mod.function("tf_ink2_tobf"),
+@@ -219,7 +221,20 @@
+     try go(k.conv, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 128) catch unreachable), .y = @intCast(streams), .z = z }, 128, &a);
+ }
+ 
+-/// ops.cu's RewindSite: a conv site's slot-0 state, byte offsets of its rows in a hist and in a slot's backup, its C.
++/// Static MLP convolution with slot-order expert reduction as its input.
++pub fn moeConv(k: *const Kernels, s: cuda.Stream, c: ConvArgs, streams: usize, weights: u64, slots: usize) !void {
++    try convFits(c);
++    if (c.mode != 2 or c.dyn != 0 or c.parts != 1 or c.round_in != 0 or
++        slots == 0 or slots > 32 or weights == 0) return error.BadMoeConv;
++    var a: cuda.Args = .{};
++    a.add(c);
++    a.add(weights);
++    a.add(int(slots));
++    const z: u32 = @intCast(std.math.divCeil(i32, c.rows, 32) catch unreachable);
++    try go(k.moe_conv, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 128) catch unreachable), .y = @intCast(streams), .z = z }, 128, &a);
++}
++
++/// ops.cu's RewindSite: a conv site's slot-0 state, byte offsets of its rows in a hist and in a slot's backup, its C.
+ pub const RewindSite = extern struct { state: u64, hist: i64, backup: i64, c: i32, pad: i32 = 0 };
+ 
+ /// A slot's last window keeps `n` rows: every site's state from its backup (`backup`: the slot's) and `hist` rows.
+diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling2/mini_visit.zig
+--- a/zig/src/families/inkling2/mini_visit.zig
++++ b/zig/src/families/inkling2/mini_visit.zig
+@@ -471,7 +471,21 @@
+         mix.norm[0] = L.mlp_norm;
+         try ops.mix(&k.ops, s, mix);
+     }
+-    try moe(m, k, s, r, L);
+-    // the MLP conv: the next visit's state is bf16(h32 + bf16(conv(moe)))
+-    try conv(m, k, s, r, v, .mlp, .{ .x = m.s.moe, .state = 0, .w = L.mlp_conv, .resid = m.s.h32, .out = hout, .x_bf16 = 1, .c = @intCast(h), .rows = 0, .mode = 2 });
+-}
++    const Fusion = struct { var on: ?bool = null; };
++    if (Fusion.on == null) Fusion.on = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_MOE_CONV_FUSED");
++    const fused = !r.prompt and Fusion.on.? and t.topk <= 32;
++    const y_bf16 = try moe(m, k, s, r, L, fused);
++    // The MLP conv: the next visit's state is bf16(h32 + bf16(conv(moe))).
++    if (fused) {
++        var c: ops.ConvArgs = .{
++            .x = m.s.y, .state = m.conv[v][@intFromEnum(Site.mlp)],
++            .w = L.mlp_conv, .resid = m.s.h32, .out = hout,
++            .x_bf16 = @intFromBool(y_bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2,
++            .segs = m.s.conv_segs, .state_stride = 3 * @as(i64, @intCast(h)),
++        };
++        if (m.hist_on) c.hist = m.hist[v][@intFromEnum(Site.mlp)];
++        try ops.moeConv(&k.ops, s, c, r.streams, m.s.rw, t.topk);
++    } else {
++        try conv(m, k, s, r, v, .mlp, .{ .x = m.s.moe, .state = 0, .w = L.mlp_conv, .resid = m.s.h32, .out = hout, .x_bf16 = 1, .c = @intCast(h), .rows = 0, .mode = 2 });
++    }
++}
+@@ -500,7 +500,7 @@
+         L.experts.format == .mxfp8 and h % 32 == 0 and inter % 32 == 0;
+ }
+ 
+-fn moe(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const wts.Layer) !void {
++fn moe(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const wts.Layer, fuse_output: bool) !bool {
+     const t = m.c;
+     const h: usize = t.hidden;
+     const n = r.n;
+@@ -561,7 +561,8 @@
+-        try k.glue.combine(s, m.s.y, .bf16, m.s.rw, m.s.moe, .bf16, n, t.topk, h);
+-    } else {
+-        try gx.decode(s, .up, up_in, L.experts, m.s.plan, m.s.act, items, pairs, tile, -1);
+-        try gx.decode(s, .down_f32, down_in, L.experts, m.s.plan, m.s.y, items, pairs, tile, -1);
+-        try k.glue.combine(s, m.s.y, .f32, m.s.rw, m.s.moe, .bf16, n, t.topk, h);
+-    }
+-}
++        if (!fuse_output) try k.glue.combine(s, m.s.y, .bf16, m.s.rw, m.s.moe, .bf16, n, t.topk, h);
++    } else {
++        try gx.decode(s, .up, up_in, L.experts, m.s.plan, m.s.act, items, pairs, tile, -1);
++        try gx.decode(s, .down_f32, down_in, L.experts, m.s.plan, m.s.y, items, pairs, tile, -1);
++        if (!fuse_output) try k.glue.combine(s, m.s.y, .f32, m.s.rw, m.s.moe, .bf16, n, t.topk, h);
++    }
++    return expert_prompt;
++}
