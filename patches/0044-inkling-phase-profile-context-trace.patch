@@ -12,7 +12,7 @@ diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkli
          const p = s.prompt();
          const at = l.fill.?;
          if (s.isCancelled()) return error.Cancelled;
-@@ -449,17 +451,21 @@
+@@ -449,7 +451,9 @@
          return @intCast(h % ring);
      }
  
@@ -23,9 +23,7 @@ diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkli
          const x = self(ptr);
          const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
          if (position != l.len or l.fill != null) return error.PositionMismatch;
-         const h = x.next;
-         try x.drawRows(l, l.last, 0, 1, position, x.handle(), 0, &.{}, 0);
-         return h;
+@@ -486,7 +490,9 @@
      }
  
      /// The first token among the grammar's allowed ones (`mask`: one row of bits).
@@ -36,7 +34,7 @@ diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkli
          const x = self(ptr);
          const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
          if (position != l.len or l.fill != null) return error.PositionMismatch;
-@@ -476,7 +482,9 @@
+@@ -499,7 +505,9 @@
          };
      }
  
@@ -47,7 +45,7 @@ diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkli
          const x = self(ptr);
          const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
          const t = try x.value(feed);
-@@ -517,9 +525,12 @@
+@@ -540,9 +548,12 @@
          return out[0];
      }
  
@@ -62,7 +60,7 @@ diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkli
          const chains = try x.gpa.alloc(mm.Chain, windows.len);
          defer x.gpa.free(chains);
          var total: usize = 0;
-@@ -569,7 +580,23 @@
+@@ -596,7 +607,23 @@
          }
          var got: [round_rows]u32 = undefined;
          try x.s.synchronize();
@@ -87,7 +85,7 @@ diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkli
          try x.tok.download(ring * 4, std.mem.sliceAsBytes(got[0..total]));
          if (masked) for (got[0..total]) |t| if (t >= x.vocab()) return error.NoAllowedToken; // a grammar row with no usable score
          at = 0;
-@@ -585,7 +612,9 @@
+@@ -618,7 +645,9 @@
  
      /// Each window keeps a prefix of its rows: a cut one's length and conv states roll back to that prefix (the
      /// backup and the row inputs its verify recorded); the caches' rows past it are written over by later rows.
