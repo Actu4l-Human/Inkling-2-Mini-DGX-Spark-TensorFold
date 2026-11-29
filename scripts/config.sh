@@ -50,7 +50,7 @@ XGRAMMAR_REF=97787376faee5ed8466cfad57c99855e4ce2f6aa
 # with PTX ISA 9.2's native cvt instructions on sm_121a (nvcc 13.2+). NATIVE_FP_DECODE=0 builds the generic decode.
 NATIVE_FP_DECODE="${NATIVE_FP_DECODE:-1}"
 TF_TAG="c4-${TF_REF:0:7}"
-IMAGE="${IMAGE:-tensorfold-inkling2-perf:${TF_TAG}-p51}"
+IMAGE="${IMAGE:-tensorfold-inkling2-perf:${TF_TAG}-p70-v3}"
 image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
     cat patches/*.patch 2>/dev/null
@@ -89,7 +89,11 @@ DRAFTER_FETCH="${DRAFTER_FETCH:-1}"   # scripts/prepare.sh runs scripts/fetch.sh
 DFLASH2=0; [[ "$DRAFTS" == 1 && ( "$DRAFTER" == dflash2 || "$DRAFTER" == hybrid ) ]] && DFLASH2=1
 DSPARK=0; [[ "$DRAFTS" == 1 && ( "$DRAFTER" == dspark || "$DRAFTER" == hybrid ) ]] && DSPARK=1
 # hybrid: the checkpoint folder is the DSpark head's (mini_hybrid.zig reads TF_INKLING2_DSPARK_DIR)
-if [[ "$DRAFTS" == 1 && "$DRAFTER" == hybrid ]]; then export TF_INKLING2_DSPARK_DIR="${TF_INKLING2_DSPARK_DIR:-$MODEL_MOUNT}"; fi
+if [[ "$DRAFTS" == 1 && "$DRAFTER" == hybrid ]]; then
+  export TF_INKLING2_DSPARK_DIR="${TF_INKLING2_DSPARK_DIR:-$MODEL_MOUNT}"
+else
+  unset TF_INKLING2_DSPARK_DIR
+fi
 # DSpark's measured depth policy (perf.py on this recipe's base with DSpark): lone streams priced by
 # their measured costs (c1 +17.9%) and shared rounds drafting full blocks (c8 +8.0%). DFlash2 alone keeps 0018's policy.
 if [[ "$DSPARK" == 1 ]]; then
@@ -97,6 +101,8 @@ if [[ "$DSPARK" == 1 ]]; then
   export TF_INKLING2_SHARED_COSTS="${TF_INKLING2_SHARED_COSTS:-0}"
 fi
 # Experimental knobs are disabled unless explicitly selected.
+source "$(dirname "${BASH_SOURCE[0]}")/v3-config.sh"
+v3_defaults
 for _perf_key in TF_INKLING2_PERF_ADAPTIVE TF_INKLING2_PERF_LEARN_ROWS TF_INKLING2_PERF_GRAPH_LRU TF_INKLING2_PERF_TRACE TF_INKLING2_PERF_FP8_PAGES TF_INKLING2_PERF_FP8_ATTN_PAIR TF_INKLING2_PERF_MOE_CONV_FUSED TF_INKLING2_PERF_CONTEXT_STRICT TF_INKLING2_PERF_CONTEXT_TRACE; do
   _perf_value="${!_perf_key:-0}"
   [[ "$_perf_value" =~ ^[01]$ ]] || { echo "$_perf_key must be 0 or 1" >&2; exit 1; }
@@ -179,6 +185,7 @@ fi
 if [[ "$TF_INKLING2_PERF_FP8_ATTN_PAIR" == 1 && ( "$KV_DTYPE" != fp8 || "$NATIVE_FP_DECODE" != 1 ) ]]; then
   echo "FP8 attention pair experiment needs FP8 KV and native FP decode" >&2; exit 1
 fi
+v3_validate || exit 1
 # FP8 attention projections (patch 0012; lossy, the engine's default is off): half the attention weight bytes, decode
 # about +22% at one stream. Teacher-forced top-1 agreement with bf16 98.26% (fp8 KV alone 98.52%).
 # TF_INKLING2_ATTN_FP8=0 serves the exact bf16 projections.

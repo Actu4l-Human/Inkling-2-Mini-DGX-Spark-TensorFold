@@ -80,4 +80,11 @@ Inkling-2-Mini-DFlash2 (a local folder; not included in this repository or its i
   it is copied, modified or redistributed by this project. DFlash (https://github.com/z-lab/dflash, MIT) is the method
   it follows.
 
+Recipe v3 additions (upstream MiaAI-Lab commit df1a5abc8a58aaab749863baf3e8b9f501d58936)
+  knapcio/Inkling-2-Mini-1x-DGX-Spark (MIT), https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark:
+  the 65,536-token hot-vocabulary membership data and optimization ideas.
+  Andy Shu (@blaesus), dsgb10 / pico (MIT), https://github.com/blaesus/dsgb10 and
+  https://github.com/Picom-code/pico-dgx-ds4: lossless bf16x format; the engine patch includes LICENSES/pico-MIT.txt.
+  Upstream's attribution and source commit are documented in CREDITS.md and the imported patch headers.
+
 See CREDITS.md for everyone this project builds on.

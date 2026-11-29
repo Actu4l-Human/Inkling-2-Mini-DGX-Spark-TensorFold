@@ -26,7 +26,7 @@
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, NATIVE_FP_DECODE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
 #            RECLAIM_CHECKPOINT_CACHE=1, CUDA_PREFLIGHT=1, VALIDATE_ON_START=quick|full|0, VALIDATION_REQUIRED=0
-#   engine   every TENSORFOLD_*, TF_INKLING2_*, TF_NVFP4_*, TF_REASONING_*, TF_TOOL_CALL_* and TF_KPROF* variable goes into the
+#   engine   every TENSORFOLD_*, TF_INKLING2_*, TF_NVFP4_*, TF_QMMF_*, TF_CK8_*, TF_REASONING_*, TF_TOOL_CALL_* and TF_KPROF* variable goes into the
 #            container (TENSORFOLD_API_KEY by name only)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
@@ -235,7 +235,7 @@ while IFS='=' read -r name _; do
   # Empty calibration overrides deliberately mean no override.
   if [[ "$name" =~ ^TF_INKLING2_PERF_(VERIFY_MS|CONTEXT_MS|DFLASH_HOLD_MS|DSPARK_HOLD_MS)$ && -z "${!name}" ]]; then continue; fi
   ENV_ARGS+=(-e "$name=${!name}")
-done < <(env | grep -E '^(TENSORFOLD|TF_INKLING2|TF_NVFP4|TF_REASONING|TF_TOOL_CALL)_[A-Z0-9_]+=|^TF_KPROF(_[A-Z0-9_]+)?=|^TF_SHARED_PRICE_LOG=' || true)
+done < <(env | grep -E '^(TENSORFOLD|TF_INKLING2|TF_NVFP4|TF_QMMF|TF_CK8|TF_REASONING|TF_TOOL_CALL)_[A-Z0-9_]+=|^TF_KPROF(_[A-Z0-9_]+)?=|^TF_SHARED_PRICE_LOG=' || true)
 KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; KEY_ARGS=(-e TENSORFOLD_API_KEY); }
 
 step 3 "Launch: container $CONTAINER_NAME"

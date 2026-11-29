@@ -73,7 +73,7 @@ fi
 env -i PATH="$PATH" HOME="$tmp/home" KV_DTYPE=fp8 SHARED_KV=1 TF_INKLING2_PERF_FP8_PAGES=1 DRAFTER=hybrid bash -eu -c '
   source "$1"
   [[ "$TF_INKLING2_SHARED_KV" == 1 && "$TF_INKLING2_PERF_FP8_PAGES" == 1 && "$TF_INKLING2_DRAFT_PAGES" == 1 ]]
-  [[ "$IMAGE" == *-p51 ]]
+  [[ "$IMAGE" == *-p70-v3 ]]
 ' _ "$cfg"
 if env -i PATH="$PATH" HOME="$tmp/home" TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS=8 bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
   echo 'Invalid wide TC threshold incorrectly accepted' >&2; exit 1
@@ -112,3 +112,27 @@ if env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" adaptiv
   echo "Context profile accepted absent calibration" >&2; exit 1
 fi
 echo "PASS: p51 profile plans, context gate, FP8 adaptive, diagnostic and prefill controls"
+
+# v3's planner and scratch restrictions are deliberate; inherited flags must
+# not change a reproducible baseline or leak into a different profile.
+rm -f .env
+env -i PATH="$PATH" HOME="$tmp/home" bash -eu -c '
+  source "$1"
+  for k in "${V3_FLAGS[@]}"; do [[ "${!k}" == 0 ]]; done
+' _ "$cfg"
+for key in TF_INKLING2_DFLASH2_VCAP TF_INKLING2_DFLASH2_BV TF_INKLING2_DFLASH2_PRICING_V2 TF_INKLING2_FA2_KV8_EXPAND; do
+  if env -i PATH="$PATH" HOME="$tmp/home" DRAFTER=hybrid SHARED_KV=1 KV_DTYPE=fp8 TF_INKLING2_PERF_FP8_PAGES=1 "$key=1" bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
+    echo "unsafe hybrid/shared v3 setting accepted: $key" >&2; exit 1
+  fi
+done
+out=$(env -i PATH="$PATH" HOME="$tmp/home" TF_INKLING2_DFLASH2_BV=1 TF_QMMF_BN64_NAT_E4M3=1 bash "$root/scripts/perf-run.sh" p51-compat --plan)
+[[ "$out" == *$'V3:\n'* && "$out" == *"Context=262144 KV=fp8 shared=1"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" v3-prefill --plan)
+[[ "$out" == *"TF_INKLING2_PROMPT_ATTN_FA2"* && "$out" == *"TF_CK8_3STAGE"* && "$out" == *"TF_INKLING2_PROMPT_MOE_V3"* && "$out" != *"TF_INKLING2_DFLASH2_BV"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" v3-fp8-fcfs --plan)
+[[ "$out" == *"prefill=fcfs/4096"* && "$out" == *"Drafter=hybrid top_k=0"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" v3-dflash-bv --plan)
+[[ "$out" == *"Drafter=dflash2 top_k=20"* && "$out" == *"TF_INKLING2_DFLASH2_BV"* && "$out" == *"Context=32768 KV=fp8 shared=0"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" v3-dflash-bv-full --plan)
+[[ "$out" == *"Drafter=dflash2 top_k=0"* && "$out" == *"TF_INKLING2_DFLASH2_BV_FULL"* ]]
+echo "PASS: v3 compatibility isolation, prefill/decode profiles, BV and scratch guards"

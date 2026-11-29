@@ -1,0 +1,102 @@
+From 5ea511b8cee92a9e41de928828617c448fba11ac Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 01:40:04 +0200
+Subject: [PATCH 38/44] inkling2: one-launch sampled verify tail
+
+Imported unchanged hunks from MiaAI-Lab recipe v3 upstream patch 0038. Shared source changes are reconciled in the final v3 patch.
+
+diff --git a/zig/kernels/cuda/sample.cu b/zig/kernels/cuda/sample.cu
+index 6fdc657f0..a45bc9a71 100644
+--- a/zig/kernels/cuda/sample.cu
++++ b/zig/kernels/cuda/sample.cu
+@@ -553,18 +553,15 @@ extern "C" __global__ void __launch_bounds__(1024) tf_draw(const __nv_bfloat16*
+ // tf_gpu_sample keeps it: OUT + r * (2 + 2 * LAW_K) gets the kept count, the row max's bits, the kept ids, then their
+ // scaled logits (the race's values, in its order). A rule past LAW_K (or top_k off) writes count 0.
+ constexpr unsigned LAW_K = 64;
+-extern "C" __global__ void __launch_bounds__(1024) tf_law_rows(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
+-                                                               unsigned* OUT) {
+-    using namespace tf_sample;
+-    __shared__ Shared s;
+-    const unsigned row = blockIdx.x, t = threadIdx.x;
+-    const Rule rl = rule[0];
+-    unsigned* o = OUT + static_cast<size_t>(row) * (2u + 2u * LAW_K);
++namespace tf_sample {
++// Row L of bf16 logits under RL (top_k 1..LAW_K) as tf_gpu_sample keeps it, into O (tf_law_rows' words).
++__device__ void law_row(const __nv_bfloat16* L, unsigned V, const Rule& rl, unsigned* o, Shared& s) {
++    const unsigned t = threadIdx.x;
+     if (rl.top_k == 0u || rl.top_k > LAW_K) {
+         if (t == 0) o[0] = 0u;
+         return;
+     }
+-    const Row r{L + static_cast<size_t>(row) * V, V, rl.inv_t, t, t & 31u, t >> 5};
++    const Row r{L, V, rl.inv_t, t, t & 31u, t >> 5};
+     const float m = row_max(r, s);
+     float z = 0.0f;
+     const unsigned n_cand = first_block(r, m, rl.top_p, rl.near, rl.top_k, z, s);
+@@ -580,6 +577,24 @@ extern "C" __global__ void __launch_bounds__(1024) tf_law_rows(const __nv_bfloat
+         o[2u + LAW_K + t] = __float_as_uint(val(s.ck[t]));
+     }
+ }
++}  // namespace tf_sample
++
++extern "C" __global__ void __launch_bounds__(1024) tf_law_rows(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
++                                                               unsigned* OUT) {
++    __shared__ tf_sample::Shared s;
++    const unsigned row = blockIdx.x;
++    const tf_sample::Rule rl = rule[0];
++    tf_sample::law_row(L + static_cast<size_t>(row) * V, V, rl, OUT + static_cast<size_t>(row) * (2u + 2u * LAW_K), s);
++}
++
++// The same over a round's chosen rows: block b takes row ROWS[b] under rule[ROWS[b]] (TF_INKLING2_SAMPLED_TAIL_V2).
++extern "C" __global__ void __launch_bounds__(1024) tf_law_rows_at(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
++                                                                  const unsigned* ROWS, unsigned* OUT) {
++    __shared__ tf_sample::Shared s;
++    const unsigned row = ROWS[blockIdx.x];
++    const tf_sample::Rule rl = rule[row];
++    tf_sample::law_row(L + static_cast<size_t>(row) * V, V, rl, OUT + static_cast<size_t>(row) * (2u + 2u * LAW_K), s);
++}
+ 
+ // The same over a column subset whose token ids are IDS (int64, a draft head's vocabulary): noise and token by id.
+ extern "C" __global__ void __launch_bounds__(1024) tf_draw_ids(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
+diff --git a/zig/src/cuda/sample.zig b/zig/src/cuda/sample.zig
+index 8be366de9..0d11da31b 100644
+--- a/zig/src/cuda/sample.zig
++++ b/zig/src/cuda/sample.zig
+@@ -77,6 +77,8 @@ pub const Draws = struct {
+     penalize_fn: ?Function = null,
+     /// tf_law_rows: block verification's kept target law a row (null in a kernel set built before it: no BV).
+     law_rows_fn: ?Function = null,
++    /// tf_law_rows_at: the same over chosen rows of a round, each under its own rule (null in an older kernel set).
++    law_rows_at_fn: ?Function = null,
+ 
+     /// sample.cu's SW: a slice's entries.
+     pub const draw_slice = 8192;
+@@ -87,7 +89,7 @@ pub const Draws = struct {
+     pub const topk_slice = 4096;
+ 
+     pub fn resolve(mod: Module) !Draws {
+-        return .{ .draw_fn = try mod.function("tf_draw"), .draw_ids_fn = try mod.function("tf_draw_ids"), .logprob_rows_fn = try mod.function("tf_logprob_rows"), .topk_slices_fn = try mod.function("tf_topk_slices"), .topk_merge_fn = try mod.function("tf_topk_merge"), .draw_rows_fn = mod.function("tf_draw_rows") catch null, .draw_ids_rows_fn = mod.function("tf_draw_ids_rows") catch null, .slices = slicesOf(mod), .penalize_fn = mod.function("tf_penalize_rows") catch null, .law_rows_fn = mod.function("tf_law_rows") catch null };
++        return .{ .draw_fn = try mod.function("tf_draw"), .draw_ids_fn = try mod.function("tf_draw_ids"), .logprob_rows_fn = try mod.function("tf_logprob_rows"), .topk_slices_fn = try mod.function("tf_topk_slices"), .topk_merge_fn = try mod.function("tf_topk_merge"), .draw_rows_fn = mod.function("tf_draw_rows") catch null, .draw_ids_rows_fn = mod.function("tf_draw_ids_rows") catch null, .slices = slicesOf(mod), .penalize_fn = mod.function("tf_penalize_rows") catch null, .law_rows_fn = mod.function("tf_law_rows") catch null, .law_rows_at_fn = mod.function("tf_law_rows_at") catch null };
+     }
+ 
+     /// tf_law_rows' u32 words a row (mini_bv.law_words): the kept count, the max's bits, LAW_K ids, LAW_K values.
+@@ -105,6 +107,19 @@ pub const Draws = struct {
+         try launch_.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, s, &a);
+     }
+ 
++    /// lawRows over `n` chosen rows: rows[i] (u32 on the device) of bf16 logits under rule[rows[i]], out row rows[i].
++    pub fn lawRowsAt(d: *const Draws, s: Stream, logits: u64, vocab: usize, rules: u64, rows: u64, out: u64, n: usize) !void {
++        if (n == 0) return;
++        const f = d.law_rows_at_fn orelse return error.NoLawKernel;
++        var a: launch_.Args = .{};
++        a.add(logits);
++        a.add(@as(u32, @intCast(vocab)));
++        a.add(rules);
++        a.add(rows);
++        a.add(out);
++        try launch_.launch(f, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, s, &a);
++    }
++
+     fn slicesOf(mod: Module) ?[2]Function {
+         var out: [2]Function = undefined;
+         for (&out, [_][:0]const u8{ "tf_draw_slice_top", "tf_draw_rows_finish" }) |*f, name| f.* = mod.function(name) catch return null;

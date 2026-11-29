@@ -61,3 +61,5 @@ License, Version 2.0 ([`LICENSE`](LICENSE)). The image `scripts/prepare.sh` buil
   `tools/` it adapts.
 
 - **[jmpijll](https://github.com/jmpijll)**: patches `0031`–`0040` and hybrid/shared-KV launcher changes from [MiaAI-Lab PR #2](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/2), head `b884a25437a652f087acc29428ed1550f0fd394c` (Apache-2.0). Patch files imported verbatim into the experimental `unbound-next` branch.
+
+- **MiaAI-Lab**: recipe v3 (upstream patches 0031–0049, commit [df1a5ab](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/commit/df1a5abc8a58aaab749863baf3e8b9f501d58936)); incorporated as patches 0052–0070, with the shared-file edits reconciled against this fork. See upstream CREDITS.md for the original patch-by-patch attribution, including **knapcio**'s SGLang recipe and hot-vocabulary list (MIT), **Andy Shu**'s pico/dsgb10 lossless bf16x format (MIT), and **Sun et al.** (ICLR 2025) Block Verification. The engine's bf16x MIT license and third-party notices are included by the imported patch.

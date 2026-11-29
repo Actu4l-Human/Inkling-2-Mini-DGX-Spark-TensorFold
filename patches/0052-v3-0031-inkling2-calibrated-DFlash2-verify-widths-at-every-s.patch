@@ -1,0 +1,31 @@
+From 30429f1f4e0a2d0db0c765c31b264648746ba87a Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:34:19 +0200
+Subject: [PATCH 31/44] inkling2: calibrated DFlash2 verify widths at every
+
+Imported unchanged hunks from MiaAI-Lab recipe v3 upstream patch 0031. Shared source changes are reconciled in the final v3 patch.
+
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index 11e11b663..329897230 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -67,6 +67,7 @@ pub const Rule = struct {
+     copy_guard: bool = false, // a lone stream's copies compete with its own plain rounds (Config.copy_guard)
+     node_probabilities: bool,
+     granted_depth: bool = false, // node_probabilities: a stream drafts its last grant plus draft_slack, lone ones too
++    fresh_lone: bool = false, // granted_depth: a grant of none holds the deepest chain again (Model.fresh_lone)
+     confidence_floor: ?f64 = null,
+     plain_streams: u32 = 0, // a shared round with this many streams or more drafts none (0: off; a family's switch)
+     batch_rows: u32,
+@@ -285,7 +286,10 @@ pub const Rule = struct {
+         const granted = who.granted orelse return most;
+         _ = try r.rates(who);
+         const st = &who.state.*.?;
+-        if (granted == 0) return if (!r.plain_guard or r.probePlain(st)) @min(most, r.k.draft_slack) else 0;
++        if (granted == 0) {
++            if (r.fresh_lone) return most;
++            return if (!r.plain_guard or r.probePlain(st)) @min(most, r.k.draft_slack) else 0;
++        }
+         st.plain = 0;
+         st.wait = r.k.depth_probe_every;
+         return @min(most, @as(i64, granted) + r.slack(who));

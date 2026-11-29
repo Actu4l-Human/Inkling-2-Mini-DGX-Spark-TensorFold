@@ -1,0 +1,44 @@
+From b12b542b995eee2c42c91bcce5e028fa416862b8 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:17:08 +0200
+Subject: [PATCH 47/49] ck_lane: 3-stage 48 KiB 128x128 row-scaled FP8 tiles,
+
+Imported unchanged hunks from MiaAI-Lab recipe v3 upstream patch 0047. Shared source changes are reconciled in the final v3 patch.
+
+diff --git a/zig/kernels/cuda/ck_lane.cu b/zig/kernels/cuda/ck_lane.cu
+index e7bfffa48..c570d30b9 100644
+--- a/zig/kernels/cuda/ck_lane.cu
++++ b/zig/kernels/cuda/ck_lane.cu
+@@ -38,7 +38,7 @@ struct SplitCols {
+ };
+ 
+ // x e4m3 [M, K] and w e4m3 [npad/64, K/64, 8, 32, 2, 8], both in the fragment order quant8 and the FP8 pack write.
+-template <typename C, bool CLUSTER, bool ROW_SCALE = false, bool SPLIT = false>
++template <typename C, bool CLUSTER, bool ROW_SCALE = false, bool SPLIT = false, int STAGES = tf_ck::STAGES>
+ __device__ __forceinline__ void lane(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w, float alpha,
+                                      __nv_bfloat16* __restrict__ out, float* __restrict__ part, int M, int N, int K,
+                                      int SK, int group, const float* __restrict__ row_scales = nullptr,
+@@ -217,6 +217,23 @@ extern "C" __global__ void __launch_bounds__(256)
+                                                                      group, row_scales, &split);
+ }
+ 
++// The same two tiles on a 3-stage ring (48 KiB): two CTAs share an SM. Same K order, same sums, same stores.
++extern "C" __global__ void __launch_bounds__(256, 2)
++    tf_ck8_128_row3(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w, float w_scale,
++                    const float* __restrict__ row_scales, __nv_bfloat16* __restrict__ out, int M, int N, int K,
++                    int group) {
++    tf_ck::lane<tf_ck::Cfg<128, 128, 2, 4, true>, false, true, false, 3>(x, w, w_scale, out, nullptr, M, N, K, 1,
++                                                                         group, row_scales);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2)
++    tf_ck8_128_row_split3(const uint8_t* __restrict__ x, const uint8_t* __restrict__ w, float w_scale,
++                          const float* __restrict__ row_scales, int M, int N, int K, int group,
++                          const tf_ck::SplitCols split) {
++    tf_ck::lane<tf_ck::Cfg<128, 128, 2, 4, true>, false, true, true, 3>(x, w, w_scale, nullptr, nullptr, M, N, K, 1,
++                                                                        group, row_scales, &split);
++}
++
+ // P3: Per-row e4m3 quantization into fragment order (1 block of 256 threads per row).
+ extern "C" __global__ void __launch_bounds__(256)
+     tf_ck_quant8_row(const __nv_bfloat16* __restrict__ x, int ldx, int M, int K, uint8_t* __restrict__ out,

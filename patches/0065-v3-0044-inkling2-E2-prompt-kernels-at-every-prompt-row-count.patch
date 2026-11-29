@@ -1,0 +1,37 @@
+From e0a08a1790b39edfd00247849c6843eb260177b6 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 06:09:24 +0200
+Subject: [PATCH 44/44] inkling2: E2 prompt kernels at every prompt row count
+
+Imported unchanged hunks from MiaAI-Lab recipe v3 upstream patch 0044. Shared source changes are reconciled in the final v3 patch.
+
+diff --git a/zig/src/families/inkling2/loop.zig b/zig/src/families/inkling2/loop.zig
+index ad0871ac8..bdccb25cc 100644
+--- a/zig/src/families/inkling2/loop.zig
++++ b/zig/src/families/inkling2/loop.zig
+@@ -216,9 +216,11 @@ pub fn glueV2On() bool {
+     return S.v.?;
+ }
+ 
+-/// Glue v2's prompt gates: the fused down path (rank 64, H % 256 == 0, rows the tiled kernels take).
++/// Glue v2's prompt gates: the fused down path (rank 64, H % 256 == 0, rows the tiled kernels take). With
++/// TF_INKLING2_LOOP_TC every prompt call takes them, whatever its row count: the TC gates reorder fp32 sums, and the
++/// prompt cache's marks cut chunks down to one row, so a row must keep its bits whichever chunk it lands in.
+ pub fn glueFits(rows: usize, h: usize, rank: usize) bool {
+-    return rows >= tiled_down_min_rows and rank == 64 and h % 256 == 0;
++    return rows > 0 and (rows >= tiled_down_min_rows or loopTcOn()) and rank == 64 and h % 256 == 0;
+ }
+ 
+ /// TF_INKLING2_LOOP_TC=0: glue v2's prompt gates run down, lin and norm as three scalar kernels (bitwise the old gates).
+@@ -266,9 +268,11 @@ pub fn gatesPrefillInv(k: *const Kernels, s: cuda.Stream, a: GateArgs, gi: GateI
+     args.add(gi);
+     args.add(ms);
+     if (loopTcOn() and ms.n > 0 and h % 64 == 0) {
++        // tf_ink2_loop_gate_tc holds a partial last 16-row tile: any row count
+         const tg: cuda.Dim3 = .{ .x = @intCast(n), .y = std.math.divCeil(u32, rows, tc_rows) catch unreachable, .z = 1 };
+         return cuda.launch.launch(k.gate_tc, .{ .grid = tg, .block = .{ .x = threads } }, s, &args);
+     }
++    if (rows < tiled_down_min_rows) return error.Inkling2LoopShape;
+     // the gate is the fastest grid axis in both: a row tile's gates run together, their shared reads hit L2
+     const dg: cuda.Dim3 = .{ .x = @intCast(n), .y = std.math.divCeil(u32, rows, down_rows) catch unreachable, .z = 1 };
+     try cuda.launch.launch(k.gate_down_inv, .{ .grid = dg, .block = .{ .x = threads } }, s, &args);

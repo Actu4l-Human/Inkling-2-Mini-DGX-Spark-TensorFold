@@ -146,7 +146,7 @@ CACHE_MODES = ("cold", "warm", "both", "replay")
 
 
 def make_jobs(streams, pad, tokens, effort, budget, seed, temperature=.6,
-              prompt=CODE, draft=True, nonce=None):
+              prompt=CODE, draft=True, nonce=None, top_k=0):
     cpt = client.calibrate(client.sentence, seed)[0] if pad else 4.0
     jobs = []
     for i in range(streams):
@@ -159,7 +159,7 @@ def make_jobs(streams, pad, tokens, effort, budget, seed, temperature=.6,
         jobs.append({
             "request": i, "pad": pad, "seed": seed+i, "effort": effort,
             "thinking_budget": budget, "max_tokens": tokens, "temperature": temperature,
-            "draft_requested": draft,
+            "draft_requested": draft, "top_k": top_k,
             "prompt": prefix + (filler + "\n\n" if filler else "") + prompt,
         })
     return jobs
@@ -176,7 +176,7 @@ def run_jobs(jobs, timeout=1800, prime_tokens=None):
                         thinking=True, reasoning_effort=job["effort"],
                         thinking_budget=job["thinking_budget"], temperature=job["temperature"],
                         seed=job["seed"], stream=True, draft=job["draft_requested"],
-                        timeout=timeout, top_p=1., top_k=0)
+                        timeout=timeout, top_p=1., top_k=job.get("top_k",0))
         row = stats(r)
         # Do not retain prompts or reasoning text in performance reports.
         row.update({k:v for k,v in job.items() if k != "prompt"})
@@ -216,9 +216,11 @@ def matrix_cell(count, pad, mode, runs):
 
 
 def run_matrix(streams, pads, reps, tokens, effort, budget, seed, temperature=.6,
-               prompt=CODE, draft=True, *, cache_mode="cold", timeout=1800):
+               prompt=CODE, draft=True, *, cache_mode="cold", timeout=1800, top_k=0):
     if cache_mode not in CACHE_MODES:
         raise ValueError("invalid cache mode")
+    if type(top_k) is not int or not 0 <= top_k <= 200058:
+        raise ValueError("invalid top_k")
     if not streams or not pads or min(streams)<1 or min(pads)<0 or reps<1 or tokens<1:
         raise ValueError("invalid matrix dimensions")
     if not 0 <= budget < tokens:
@@ -231,7 +233,7 @@ def run_matrix(streams, pads, reps, tokens, effort, budget, seed, temperature=.6
             for rep in range(reps):
                 batch_seed = seed+pi*100000+count*1000+rep
                 nonce = None if cache_mode=="replay" else uuid.uuid4().hex
-                jobs = make_jobs(count,pad,tokens,effort,budget,batch_seed,temperature,prompt,draft,nonce)
+                jobs = make_jobs(count,pad,tokens,effort,budget,batch_seed,temperature,prompt,draft,nonce,top_k=top_k)
                 prime = None
                 for mode in modes:
                     if mode=="warm" and prime is None:
@@ -274,6 +276,7 @@ def main():
     p.add_argument("--thinking-budget",default=os.getenv("THINK_BUDGET","1024"),type=int)
     p.add_argument("--seed",default=1234,type=int)
     p.add_argument("--temperature",default=.6,type=float)
+    p.add_argument("--top-k",default=0,type=int)
     p.add_argument("--cache-mode",choices=CACHE_MODES,default="cold")
     p.add_argument("--timeout",type=int,default=1800)
     p.add_argument("--no-draft",action="store_true")
@@ -282,17 +285,19 @@ def main():
     a=p.parse_args()
     if min(a.reps,a.tokens,a.timeout)<1 or not 0<=a.thinking_budget<a.tokens or max(a.streams)>16:
         p.error("positive reps/tokens/timeout, 1..16 streams, and 0 <= thinking budget < tokens required")
+    if not 0 <= a.top_k <= 200058:
+        p.error("top-k must be between 0 and 200058")
     model=client.model_id()
     config={"model":model,"streams":a.streams,"pads":a.pad,"reps":a.reps,"tokens":a.tokens,
             "effort":a.effort,"thinking_budget":a.thinking_budget,"seed":a.seed,"draft":not a.no_draft,
-            "cache_mode":a.cache_mode,"temperature":a.temperature,"timeout":a.timeout,"workload":a.workload}
+            "cache_mode":a.cache_mode,"temperature":a.temperature,"top_k":a.top_k,"timeout":a.timeout,"workload":a.workload}
     import validation_identity as I
     config["profile_label"] = os.getenv("PERF_PROFILE", "unspecified")
     config["deployment"] = I.identity(client.API_URL, model, os.getenv("CONTAINER_NAME","inkling2-mini-perf"))
     print(json.dumps(config),flush=True)
     data=run_matrix(a.streams,a.pad,a.reps,a.tokens,a.effort,a.thinking_budget,a.seed,
                     a.temperature,CODE if a.workload=="code" else PROSE,not a.no_draft,
-                    cache_mode=a.cache_mode,timeout=a.timeout)
+                    cache_mode=a.cache_mode,timeout=a.timeout,top_k=a.top_k)
     if a.json_out:
         atomic_json(a.json_out,{"schema_version":2,"config":config,"matrix":data})
     return client.PASS

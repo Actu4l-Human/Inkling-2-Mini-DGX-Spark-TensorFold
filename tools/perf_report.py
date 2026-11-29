@@ -8,7 +8,7 @@ from pathlib import Path
 import bench_agents as B
 
 WORKLOAD_KEYS=("model","streams","pads","reps","tokens","effort","thinking_budget","seed",
-               "draft","cache_mode","temperature","workload")
+               "draft","cache_mode","temperature","top_k","workload")
 
 def numeric(v):
     return type(v) in (int,float) and math.isfinite(v)
@@ -89,7 +89,7 @@ def paired_rows(a,b):
 
 def compare(before,after,cache_tolerance=.05):
     ac,aa=extract(before);bc,bb=extract(after)
-    diffs=[k for k in WORKLOAD_KEYS if ac.get(k)!=bc.get(k)]
+    diffs=[k for k in WORKLOAD_KEYS if ac.get(k,0 if k=="top_k" else None)!=bc.get(k,0 if k=="top_k" else None)]
     comparisons=[]
     for key,b in bb.items():
         a=aa.get(key)

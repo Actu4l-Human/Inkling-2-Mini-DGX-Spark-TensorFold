@@ -30,5 +30,6 @@ if (( host )); then
   cd "$tmp"
   zig test zig/src/core/lanes/perf_shared.zig -lc
   zig test zig/src/core/lanes/context_prices.zig -lc
+  zig test zig/src/families/inkling2/mini_bv.zig -lc
   zig build test-lane-api-host test-server-cpu test-inkling2-cuda-host
 fi

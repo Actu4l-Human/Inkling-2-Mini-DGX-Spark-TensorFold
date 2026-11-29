@@ -148,6 +148,13 @@ class ToolingTest(unittest.TestCase):
         self.assertEqual([x[1] for x in calls],[64,None])
         self.assertEqual(calls[0][0],calls[1][0])
 
+    def test_v3_sampling_jobs(self):
+        jobs=B.make_jobs(2,0,8192,.2,1024,1,top_k=20)
+        self.assertEqual([j["top_k"] for j in jobs],[20,20])
+        self.assertEqual(B.make_jobs(1,0,8192,.2,1024,1)[0]["top_k"],0)
+        with self.assertRaises(ValueError):
+            B.run_matrix([1],[0],1,8192,.2,1024,1,top_k=-1)
+
     def test_mixed_job_coverage(self):
         with patch.object(client,"calibrate",return_value=(4.,True)):
             jobs=S.make_jobs(8,[0,20,40,60],[128,512,1024,2048],["high",.2,.4,.6],8192,1,0)
