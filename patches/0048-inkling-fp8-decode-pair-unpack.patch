@@ -129,17 +129,18 @@ diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/
 diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
 --- a/zig/src/families/inkling2/kernels.zig
 +++ b/zig/src/families/inkling2/kernels.zig
-@@ -119,7 +119,8 @@
+@@ -120,8 +120,9 @@
      // sliding prompt rows: attention, sink and gate in one launch (TF_INKLING2_SLIDE_PROMPT)
      attn_slide: cuda.Function,
      attn_slide8: cuda.Function,
+     attn_slide8_fast: cuda.Function,
 -    attn_db: cuda.Function, // tf_ink2_attn with the next K/V tile prefetched (bf16 caches, TF_INKLING2_ATTN_DB)
 +    attn_db: cuda.Function, // tf_ink2_attn with the next K/V tile prefetched (bf16 caches, TF_INKLING2_ATTN_DB)
 +    attn8_pair: cuda.Function, // opt-in paired native FP8 decode unpack
  
      pub fn load(d: *const cuda.Driver) !Kernels {
          if (!cuda.kernels.available) return error.BuiltWithoutKernels;
-@@ -138,7 +138,8 @@
+@@ -146,8 +147,9 @@
          const attn_db = try mod.function("tf_ink2_attn_db");
          try attn_db.allowDynamicShared(db_shared);
          return .{
@@ -148,6 +149,7 @@ diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/k
 +            .attn8_pair = try mod.function("tf_ink2_attn8_pair"),
              .attn_slide = attn_slide,
              .attn_slide8 = attn_slide8,
+             .attn_slide8_fast = attn_slide8_fast,
              .mod = mod,
 @@ -371,7 +371,11 @@
  }
