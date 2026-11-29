@@ -1,7 +1,10 @@
 diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
 --- a/zig/src/core/lanes/stream.zig
 +++ b/zig/src/core/lanes/stream.zig
-@@ -162,2 +162,5 @@
+@@ -163,8 +163,11 @@
+     eos: []const u32,
+     sampling: ?Sampling,
+     penalties: Penalties = .{},
 -    drafts: bool,
 -    proposer: ?Proposer,
 +    drafts: bool,
@@ -9,14 +12,161 @@ diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
 +    perf_drafter: u8 = 0,
 +    perf_hold_costs: []const @import("hold_price.zig").HoldCost = &.{},
 +    proposer: ?Proposer,
+     recall: ?*Reader,
+     stop_check: ?StopCheck,
+     cancel_check: ?CancelCheck,
 diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
 --- a/zig/src/core/lanes/config.zig
 +++ b/zig/src/core/lanes/config.zig
-@@ -16,1 +16,2 @@
+@@ -13,150 +13,156 @@
+ /// What a backend reports about its loaded model: the attributes the Python engine reads at setup.
+ pub const Model = struct {
+     fixed_draft_block: bool = false, // a positive draft depth runs one fixed block pass
 -    learn_row_costs: bool = false, // shared_costs came from another machine: learn what a row costs here
 +    learn_row_costs: bool = false, // shared_costs came from another machine: learn what a row costs here
 +    perf_verify_override: bool = false, // opt-in Inkling measured forward prices
-@@ -152,1 +153,6 @@
+     allocate_shared_drafts: bool = false, // reserve useful shared head rows before a proposal pass
+     limit_shared_drafts: bool = false, // retain the cost rule's depth cap before reserving shared rows
+     root_copies: bool = false, // verified context copies precede head drafts and skip their proposal pass
+     copy_drafts: bool = true, // global serving switch, independent of shared verification capacity
+     own_copy_rates: bool = false, // a copy window is priced by its stream's own copies, not copy_rate's prior
+ 
+     exact_width: u32 = 1, // the widest window that reproduces one-token steps bit for bit
+     first_copy_rows: u32 = 0, // a lone stream's first copy window (0: the exact width)
+     gpu_tokens: bool = false, // one-token rounds may run a step ahead (pipelined)
+     mtp: bool = false, // a draft head is loaded
+     speculate: bool = false, // the head can draft from a verify's rows
+     speculate_early: bool = true, // draft every row's first draft behind the verify
+     draft_prior: []const f64 = &.{}, // the head's acceptance by depth until a stream has its own
+     depth_rate: f64 = 0, // the newest round's weight in a depth's acceptance estimate (0: the core's)
+     plain_guard: bool = false, // plain rounds compete with drafted depths
+     copy_guard: bool = false, // a lone stream's copies compete with its own plain rounds (a family opts in)
+     draft_confidence: ?f64 = null,
+     floor_rates: bool = false, // Constants.floor_rates: a head whose steps cost more than the floor's cut saves
+     drafts: u32 = 1, // head drafts a round at most
+     window_costs: []const Cost = &.{}, // forward ms by exact window width (timed at load)
+     window_costs_lone: bool = false, // window_costs price a lone stream only; shared forwards use shared_costs
+     shared_drafts: u32 = 0, // allocate_shared_drafts: a shared round's most head drafts a stream (0: drafts)
+     shared_mtp_cap: u32 = 0, // most head drafts a stream chains in a shared round; a lone one chains `drafts` (0: off)
+     mtp_step_ms: f64 = 0.0, // one chained head step (timed at load)
+     shared_step_ms: ?f64 = null, // a separate shared head step; null keeps mtp_step_ms
+     draft_step_ms: f64 = 0.0, // a shared round's draft past a stream's first, as the backend's head runs it (0: priced free)
+     streams_exact: bool = true, // shared forwards keep each stream's bits
+     plain_share: bool = false, // width-one streams may share a forward without a wider per-stream window
+     hidden_rows: bool = false, // the backend runs several streams' windows in one forward
+     batch_rows: u32 = 0, // a shared forward's rows at most (0: 32)
+     max_streams: u32 = 0, // a shared forward's streams at most (0: 32)
+     shared_costs: []const Cost = &.{}, // shared forwards' ms by total rows (timed at load)
+     draft_probabilities: bool = false, // the head gives each drafted node's chance of landing
+     granted_depth: bool = false, // with draft_probabilities: every stream drafts its last grant plus a slack
+     draft_slack: u32 = 0, // drafts past a stream's last grant, short or not (0: the Constants' own)
+     lone_chances: ?LoneChances = null, // Facts.chances_lone: the chance fields for a lone priced stream's steps; the fields above stay as without chances
+     draft_streams: bool = false, // the head drafts every stream of a shared round in one batch
+     plain_streams: u32 = 0, // a shared round with this many streams or more drafts none (0: off)
+     copy_first: bool = false, // a copy ahead takes the round: the head holds no drafts for it (a drafter's own pass)
+     hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // a drafter's own hold pass, timed at load
+     head_trees: bool = false, // the head drafts trees of lanes (DraftRequest.lanes) and holds them
+     join_tail: bool = false, // a prompt in pieces leaves its last token for the next shared round's window (Backend.join)
+     piece_runs: bool = false, // a round's pieces go to the backend in one call (Backend.pieces: one forward over them)
+     join_drafts: bool = false, // with join_tail: a round's joined prompts' first drafts in one call (Engine.finishStreams)
+     replay_runs: bool = false, // a round's finals go to the backend together first (Backend.finals)
+     lane_costs: []const Cost = &.{}, // a lone stream's window ms by rows, up to its widest tree (timed at load)
+     lone_cost_tile: u32 = 0, // live lone-window pricing probes at these target row boundaries (0: off)
+     context_copies: bool = false, // a lone head window shares its agreeing copy path and appends the rest
+     copy_match: i64 = 8, // matching history tokens a copy needs
+     lone_copies: bool = true, // a lone stream proposes copies (false: only streams in shared rounds do)
+ };
+ 
+ /// A drafter's chances for a lone stream only (Facts.chances_lone): its slack and confidence floor.
+ pub const LoneChances = struct { slack: u32 = 0, confidence: ?f64 = null };
+ 
+ pub const Config = struct {
+     allocate_shared_drafts: bool = false, // reserve useful shared head rows before a proposal pass
+     limit_shared_drafts: bool = false, // retain the cost rule's depth cap before reserving shared rows
+     root_copies: bool = false,
+     family_width: u32,
+     max_copy: u32,
+     own_copy_rates: bool = false, // Model.own_copy_rates
+     first_copy: u32,
+     base_width: u32,
+     family_mtp: bool,
+     speculate_early: bool,
+     pipelined: bool,
+     plain_guard: bool,
+     copy_guard: bool = false, // Model.copy_guard: off unless the family sets it (lanes/lone_copy.zig)
+     most_drafts: u32,
+     draft_confidence: ?f64 = null,
+     family_streams: bool,
+     batch_rows: u32,
+     batch_streams: u32,
+     node_probabilities: bool,
+     granted_depth: bool = false, // Model.granted_depth
+     lone_chances: ?LoneChances = null, // Model.lone_chances (Engine.chanceStep swaps in lone())
+     plain_streams: u32 = 0, // Model.plain_streams
+     fill_lanes: u32 = 0, // rows a window may grow to with suffix-match branches (0: off; lanes/fill.zig)
+     fill_match: u32 = 8, // context tokens a suffix-match branch must match (shorter ones are coincidental phrases)
+     fill_floor: f64 = 0.35, // the share of grafted rows a stream must keep to go on reading its chain back every round
+     draft_streams: bool,
+     head_trees: bool,
+     /// a prompt in pieces leaves its last token as the pending row of its first shared round's window
+     join_tail: bool = false,
+     /// a round's pieces of several streams in one backend call (Backend.pieces), which may run them as one forward
+     piece_runs: bool = false,
+     /// with join_tail: a round's joined prompts get their first drafts in one backend call
+     join_drafts: bool = false,
+     /// a round's finished prompts to the backend together before their finishes (Backend.finals)
+     replay_runs: bool = false,
+     head_lanes: u32 = 0, // a lone stream's lanes at most, the planner picking each round's (0: the depth rule's chain)
+     head_depth: u32 = 16, // and their depth at most
+     own_prices: bool = true, // the planner prices each pick from the stream's own measured rounds (seeded from the table)
+     timed: bool = true, // false: rounds priced from the cost tables alone, no wall clock (a request drafts the same whatever the load or the requests before it)
+     depth_prior: []f64,
+     family_costs: Table,
+     shared_costs: Table,
+     lane_costs: Table, // window ms by rows to 64 (lanes/plan_lanes.zig)
+     mtp_step_ms: f64,
+     draft_step_ms: f64 = 0, // Model.draft_step_ms
+     shared_drafts: u32 = 0, // Model.shared_drafts
+     shared_mtp_cap: u32 = 0, // Model.shared_mtp_cap
+     lone_cost_tile: u32 = 0, // Model.lone_cost_tile
+     context_copies: bool = false, // Model.context_copies, within the existing verification width
+     enter_match: i64 = 8, // matching tokens a copy needs (rejects coincidental indentation)
+     copy_rate: f64 = 0.94, // a copied token's chance of landing in allocation
+     lone_copies: bool = true, // Model.lone_copies
+     k: Constants = .{},
+ 
+     pub fn init(gpa: Allocator, m: Model, max_rows: u32, max_draft: u32) !Config {
+         if (max_rows < 1) return error.BadMaxRows;
+         const width: u32 = @max(1, @min(@max(m.exact_width, 1), max_rows));
+         if (m.draft_confidence) |floor| if (!(floor >= 0 and floor <= 1)) return error.InvalidDraftConfidence;
+         if (m.head_trees and m.draft_confidence != null) return error.DraftConfidenceNeedsChain;
+         if (m.lone_chances) |lc| if (lc.confidence) |floor| if (!(floor >= 0 and floor <= 1)) return error.InvalidDraftConfidence;
+         if (m.lone_chances) |lc| if (m.head_trees and lc.confidence != null) return error.DraftConfidenceNeedsChain;
+         const max_copy = if (m.copy_drafts) width - 1 else 0;
+         const first_rows: i64 = if (m.first_copy_rows != 0) m.first_copy_rows else width;
+         const first_copy: u32 = @intCast(@max(1, @min(@as(i64, max_copy), first_rows - 1)));
+         const prior = if (m.draft_prior.len > 0) m.draft_prior else &default_prior;
+         const streams = (width >= 2 or m.plain_share) and m.streams_exact and m.hidden_rows;
+         const batch_rows: u32 = if (m.batch_rows != 0) m.batch_rows else 32;
+         var family_costs: Table = .{};
+         errdefer family_costs.deinit(gpa);
+         for (m.window_costs) |c| {
+             if (c.width >= 1 and c.width <= width) try family_costs.put(gpa, c.width, c.ms);
+         }
+         // shared forwards: window costs then timed shared rows (a later table overrides), extended to batch_rows
+         var timed: std.ArrayList(Cost) = .empty;
+         defer timed.deinit(gpa);
+         for ([_][]const Cost{ if (m.window_costs_lone) &.{} else m.window_costs, m.shared_costs }) |table| {
+             for (table) |c| {
+                 if (c.width < 1 or c.width > batch_rows) continue;
+                 for (timed.items) |*t| {
+                     if (t.width == c.width) {
+                         t.ms = c.ms;
+                         break;
+                     }
+                 } else try timed.append(gpa, c);
+             }
+         }
 -        const depth_prior = try gpa.dupe(f64, prior);
 +        if (m.perf_verify_override) {
 +            if (std.c.getenv("TF_INKLING2_PERF_VERIFY_MS")) |raw| {
@@ -24,10 +174,16 @@ diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
 +            }
 +        }
 +        const depth_prior = try gpa.dupe(f64, prior);
+         errdefer gpa.free(depth_prior);
+         return .{
+             .allocate_shared_drafts = m.allocate_shared_drafts,
 diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_drafts.zig
 --- a/zig/src/core/lanes/shared_drafts.zig
 +++ b/zig/src/core/lanes/shared_drafts.zig
-@@ -62,1 +62,19 @@
+@@ -59,7 +59,25 @@
+         return;
+     }
+     const paired = e.rule.sharedPrice(live, sampled);
 -    const counts = if (paired) |p|
 +    // Opt in only on hybrid lanes carrying child-specific price tables.
 +    // Do not override the explicit confidence/grant policy or calibration probes.
@@ -48,23 +204,33 @@ diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_dr
 +            overhead, e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)));
 +    };
 +    const counts = if (adaptive) |chosen| chosen else if (paired) |p|
+         try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(live, sampled) })
+     else
+         try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, e.rule.overheadMs(@intCast(live), sampled), e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .row_ms = e.rule.row_cost.extraMs(live, sampled), .least_rows = e.rule.row_cost.leastRows(live, sampled) });
 diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
 --- a/zig/src/families/inkling2/mini_backend.zig
 +++ b/zig/src/families/inkling2/mini_backend.zig
-@@ -205,1 +205,1 @@
+@@ -203,4 +203,4 @@
+         const sc: []const lanes.config.Cost = if (!sharedCostsOn()) &.{} else if (repriceOn()) &shared_costs else &shared_costs_old;
+         const wc: []const lanes.config.Cost = if (loneCostsOn()) &lone_costs else &.{};
 -        return .{ .copy_drafts = copies, .exact_width = verify_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = @intCast(@min(x.m.slots, round_rows)), .shared_costs = sc, .window_costs = wc, .window_costs_lone = true };
 +        return .{ .copy_drafts = copies, .exact_width = verify_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = @intCast(@min(x.m.slots, round_rows)), .shared_costs = sc, .learn_row_costs = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_LEARN_ROWS"), .shared_mtp_cap = @import("mini_perf.zig").sharedCap(), .perf_verify_override = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_ADAPTIVE"), .window_costs = wc, .window_costs_lone = true };
+     }
 diff --git a/zig/src/families/inkling2/mini_hybrid.zig b/zig/src/families/inkling2/mini_hybrid.zig
 --- a/zig/src/families/inkling2/mini_hybrid.zig
 +++ b/zig/src/families/inkling2/mini_hybrid.zig
-@@ -59,1 +59,5 @@
+@@ -56,131 +56,166 @@
+     limit: usize,
+     follow: usize, // followFromEnv
+     short: std.AutoHashMapUnmanaged(*Stream, bool) = .empty, // true: the stream drafts with DFlash 2
 -    routes: [4]u64 = @splat(0), // opened streams by Route
 +    routes: [4]u64 = @splat(0), // opened streams by Route
 +    adaptive: bool = false,
 +    perf_trace: bool = false,
 +    df_prices: @import("mini_perf.zig").HoldTable = .{},
 +    ds_prices: @import("mini_perf.zig").HoldTable = .{},
-@@ -62,3 +66,10 @@
+ 
+     pub fn init(gpa: std.mem.Allocator, ds: *dspark.Drafter, df: *dflash.Drafter, limit: usize) !*Hybrid {
 -        const h = try gpa.create(Hybrid);
 -        h.* = .{ .gpa = gpa, .ds = ds, .df = df, .limit = limit, .follow = followFromEnv(limit) };
 -        return h;
@@ -78,7 +244,78 @@ diff --git a/zig/src/families/inkling2/mini_hybrid.zig b/zig/src/families/inklin
 +            h.ds_prices = try perf.HoldTable.fromEnv("TF_INKLING2_PERF_DSPARK_HOLD_MS");
 +        }
 +        return h;
-@@ -137,1 +148,8 @@
+     }
+ 
+     pub fn deinit(h: *Hybrid) void {
+         h.short.deinit(h.gpa);
+         h.df.deinit();
+         h.ds.deinit();
+         h.gpa.destroy(h);
+     }
+ 
+     pub fn fixedBytes(h: *const Hybrid) usize {
+         return h.ds.fixedBytes() + h.df.fixedBytes();
+     }
+ 
+     pub fn reserve(h: *Hybrid, streams: u32) !void {
+         try h.ds.reserve(streams);
+         try h.df.reserve(streams);
+     }
+ 
+     pub fn drafter(h: *Hybrid) dr.Drafter {
+         return .{ .kind = "DFlash2+DSpark", .ptr = h, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn, .chances = chancesFn } };
+     }
+ 
+     fn self(ptr: *anyopaque) *Hybrid {
+         return @ptrCast(@alignCast(ptr));
+     }
+ 
+     fn tapsFn(_: *anyopaque) []const u32 {
+         return &dspark.taps;
+     }
+ 
+     /// DSpark's facts (its hold prices), with a stream's bytes for both drafters' caches; with DFlash 2's chances on
+     /// (TF_INKLING2_DFLASH2_CHANCES=1) its chance facts too: a DFlash 2 stream alone prices its drafts by them, every
+     /// other stream (DSpark's, or any in a shared round) gives none and keeps the per-depth rates.
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const h = self(ptr);
+         var f = h.ds.drafter().facts();
+         const g = h.df.drafter().facts();
+         f.stream_bytes += g.stream_bytes;
+         if (g.chances) {
+             f.chances = true;
+             f.slack = g.slack;
+             f.confidence_floor = g.confidence_floor;
+             f.chances_lone = !h.df.chances_shared; // chances (and their slack) only for a lone DFlash2 stream's steps
+         }
+         return f;
+     }
+ 
+     /// DFlash 2's chances for its stream when no other stream (of either drafter) is open, unless shared chances are on.
+     fn chancesFn(ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
+         const h = self(ptr);
+         const short = h.short.get(s) orelse return false;
+         if (!short) return false;
+         if (h.short.count() > 1 and !h.df.chances_shared) return false;
+         return h.df.drafter().chances(s, out);
+     }
+ 
+     fn isShort(h: *const Hybrid, s: *Stream) !bool {
+         return h.short.get(s) orelse error.DraftStreamUnknown;
+     }
+ 
+     /// The stream's drafter (routeOf). The lanes open a drafter after the target's first prompt step, its restore
+     /// from the prompt cache done: s.cached is where the stream resumed.
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+         const h = self(ptr);
+         const start: u64 = s.cached;
+         const r = if (start == 0) routeOf(h.limit, h.follow, s.prompt_len, 0, false, false) else routeOf(h.limit, h.follow, s.prompt_len, start, h.df.holdsContext(s, start), h.ds.holdsContext(s, start));
+         const use_df = r.dflash2();
+         h.routes[@intFromEnum(r)] += 1;
+         // TF_INKLING2_RESUME_TRACE=1: every stream's drafter (which drafter served a request, for the gates)
+         if (dspark.resumeTrace()) std.log.info("Inkling 2 Mini drafters: stream {s} prompt {d} resumed at {d}: {s} ({s}); routes short {d}, long {d}, follow_df {d}, follow_ds {d}", .{ s.id, s.prompt_len, start, if (use_df) "DFlash 2" else "DSpark", @tagName(r), h.routes[0], h.routes[1], h.routes[2], h.routes[3] });
+         try h.short.ensureUnusedCapacity(h.gpa, 1); // before the child opens: no slot left open on a failed put
+         if (use_df) try h.df.drafter().open(s) else try h.ds.drafter().open(s);
 -        h.short.putAssumeCapacity(s, use_df);
 +        h.short.putAssumeCapacity(s, use_df);
 +        if (h.adaptive) {
@@ -88,7 +325,50 @@ diff --git a/zig/src/families/inkling2/mini_hybrid.zig b/zig/src/families/inklin
 +            else
 +                h.ds_prices.slice(h.ds.drafter().facts().hold_costs);
 +        }
-@@ -182,2 +200,19 @@
+     }
+ 
+     fn releaseFn(ptr: *anyopaque, s: *Stream) void {
+         const h = self(ptr);
+         const e = h.short.fetchRemove(s) orelse return;
+         if (e.value) h.df.drafter().release(s) else h.ds.drafter().release(s);
+     }
+ 
+     fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
+         const h = self(ptr);
+         if (items.len > max_items) return error.DraftTooManyItems;
+         var a: [max_items]dr.Absorb = undefined;
+         var b: [max_items]dr.Absorb = undefined;
+         var na: usize = 0;
+         var nb: usize = 0;
+         for (items) |it| {
+             if (try h.isShort(it.stream)) {
+                 a[na] = it;
+                 na += 1;
+             } else {
+                 b[nb] = it;
+                 nb += 1;
+             }
+         }
+         if (na > 0) try h.df.drafter().absorb(a[0..na]);
+         if (nb > 0) try h.ds.drafter().absorb(b[0..nb]);
+     }
+ 
+     fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
+         const h = self(ptr);
+         if (items.len > max_items) return error.DraftTooManyItems;
+         var a: [max_items]dr.Hold = undefined;
+         var b: [max_items]dr.Hold = undefined;
+         var na: usize = 0;
+         var nb: usize = 0;
+         for (items) |it| {
+             if (try h.isShort(it.stream)) {
+                 a[na] = it;
+                 na += 1;
+             } else {
+                 b[nb] = it;
+                 nb += 1;
+             }
+         }
 -        if (na > 0) try h.df.drafter().hold(a[0..na]);
 -        if (nb > 0) try h.ds.drafter().hold(b[0..nb]);
 +        const perf = @import("mini_perf.zig");
@@ -110,6 +390,9 @@ diff --git a/zig/src/families/inkling2/mini_hybrid.zig b/zig/src/families/inklin
 +                perf.noteHold("dspark", b[0..nb], began);
 +            } else try h.ds.drafter().hold(b[0..nb]);
 +        }
+     }
+ 
+     /// Each drafter's streams in one call (one stream sync each, not one a stream).
 diff --git a/zig/src/core/lanes/perf_shared.zig b/zig/src/core/lanes/perf_shared.zig
 new file mode 100644
 --- /dev/null
