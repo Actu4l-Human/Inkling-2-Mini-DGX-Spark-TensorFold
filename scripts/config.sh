@@ -50,7 +50,7 @@ XGRAMMAR_REF=97787376faee5ed8466cfad57c99855e4ce2f6aa
 # with PTX ISA 9.2's native cvt instructions on sm_121a (nvcc 13.2+). NATIVE_FP_DECODE=0 builds the generic decode.
 NATIVE_FP_DECODE="${NATIVE_FP_DECODE:-1}"
 TF_TAG="c4-${TF_REF:0:7}"
-IMAGE="${IMAGE:-tensorfold-inkling2-perf:${TF_TAG}-p50}"
+IMAGE="${IMAGE:-tensorfold-inkling2-perf:${TF_TAG}-p51}"
 image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
     cat patches/*.patch 2>/dev/null
@@ -97,7 +97,7 @@ if [[ "$DSPARK" == 1 ]]; then
   export TF_INKLING2_SHARED_COSTS="${TF_INKLING2_SHARED_COSTS:-0}"
 fi
 # Experimental knobs are disabled unless explicitly selected.
-for _perf_key in TF_INKLING2_PERF_ADAPTIVE TF_INKLING2_PERF_LEARN_ROWS TF_INKLING2_PERF_GRAPH_LRU TF_INKLING2_PERF_TRACE TF_INKLING2_PERF_FP8_PAGES TF_INKLING2_PERF_FP8_ATTN_PAIR TF_INKLING2_PERF_MOE_CONV_FUSED; do
+for _perf_key in TF_INKLING2_PERF_ADAPTIVE TF_INKLING2_PERF_LEARN_ROWS TF_INKLING2_PERF_GRAPH_LRU TF_INKLING2_PERF_TRACE TF_INKLING2_PERF_FP8_PAGES TF_INKLING2_PERF_FP8_ATTN_PAIR TF_INKLING2_PERF_MOE_CONV_FUSED TF_INKLING2_PERF_CONTEXT_STRICT TF_INKLING2_PERF_CONTEXT_TRACE; do
   _perf_value="${!_perf_key:-0}"
   [[ "$_perf_value" =~ ^[01]$ ]] || { echo "$_perf_key must be 0 or 1" >&2; exit 1; }
   export "$_perf_key=$_perf_value"
@@ -112,6 +112,9 @@ unset _perf_key _perf_value
 if [[ -n "${TF_INKLING2_PERF_CONTEXT_MS:-}" ]]; then
   [[ "$TF_INKLING2_PERF_ADAPTIVE" == 1 && "$TF_INKLING2_PERF_LEARN_ROWS" == 0 && -z "${TF_INKLING2_PERF_VERIFY_MS:-}" ]] || {
     echo "Context curves require adaptive pricing, no row learning and no global verify override" >&2; exit 1; }
+fi
+if [[ ( "$TF_INKLING2_PERF_CONTEXT_STRICT" == 1 || "$TF_INKLING2_PERF_CONTEXT_TRACE" == 1 ) && -z "${TF_INKLING2_PERF_CONTEXT_MS:-}" ]]; then
+  echo "Context coverage/trace requires a reviewed context curve" >&2; exit 1
 fi
 if [[ -n "${TF_KPROF_PHASE:-}" ]]; then
   [[ "$TF_KPROF_PHASE" =~ ^(all|other|prefill|verify|draft_absorb|draft_hold|draft_read|rollback)$ ]] || { echo "Invalid TF_KPROF_PHASE" >&2; exit 1; }

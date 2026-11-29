@@ -73,7 +73,7 @@ fi
 env -i PATH="$PATH" HOME="$tmp/home" KV_DTYPE=fp8 SHARED_KV=1 TF_INKLING2_PERF_FP8_PAGES=1 DRAFTER=hybrid bash -eu -c '
   source "$1"
   [[ "$TF_INKLING2_SHARED_KV" == 1 && "$TF_INKLING2_PERF_FP8_PAGES" == 1 && "$TF_INKLING2_DRAFT_PAGES" == 1 ]]
-  [[ "$IMAGE" == *-p50 ]]
+  [[ "$IMAGE" == *-p51 ]]
 ' _ "$cfg"
 if env -i PATH="$PATH" HOME="$tmp/home" TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS=8 bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
   echo 'Invalid wide TC threshold incorrectly accepted' >&2; exit 1
@@ -97,3 +97,18 @@ env -i PATH="$PATH" HOME="$tmp/home" bash -eu -c '
 ' _ "$cfg"
 python3 "$root/tests/tooling-test.py"
 python3 "$root/tests/perf-test.py"
+
+# Perf runner plan mode must not touch Docker; pin the profile matrix and diagnostic classification.
+# Profiles take PROFILE before --plan; explicit calls keep this independent of the host environment.
+out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" fp8-adaptive --plan)
+[[ "$out" == *"Context=262144 KV=fp8 shared=1"* && "$out" == *"adaptive=1 strict=0 pair=0 diagnostic=0"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" trace-fp8-adaptive --plan)
+[[ "$out" == *"KV=fp8"* && "$out" == *"tokens=512 budget=128"* && "$out" == *"diagnostic=1"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" PERF_CONTEXT_MS=8:16384:1:8:80,8:16384:1:32:110,8:16384:1:64:150 bash "$root/scripts/perf-run.sh" adaptive-context-covered --plan)
+[[ "$out" == *"adaptive=1 strict=1"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" PERF_CACHE_MODE=cold PERF_PREFILL_TOKENS=4096 bash "$root/scripts/perf-run.sh" prefill-fcfs --plan)
+[[ "$out" == *"cache=cold"* && "$out" == *"prefill=fcfs/4096"* ]]
+if env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" adaptive-context-covered --plan >/dev/null 2>&1; then
+  echo "Context profile accepted absent calibration" >&2; exit 1
+fi
+echo "PASS: p51 profile plans, context gate, FP8 adaptive, diagnostic and prefill controls"

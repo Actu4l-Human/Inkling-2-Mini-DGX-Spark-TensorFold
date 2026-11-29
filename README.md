@@ -171,9 +171,24 @@ Prefill doesn't depend on the drafter.
 The first 41 engine patches are identical to the qualified source. Patches 0042 and 0043 built successfully on the Spark and adaptive quick/mixed tests passed. Patches 0044–0050 are new experimental prototypes. Do not replace the qualified image or deployment; defaults for the experimental branch use a separate image tag, container, port and state directory. The stable reference is `unbound-next` (qualified source `4312b5d`, documentation/profile freeze plus updated configuration test).
 
 
-### P0–P2 development: patches 0044–0050 (new, unqualified)
+### Patch 0051: conservative contextual pricing and next experiments (unqualified)
 
-The previously tested 43-patch image (recipe hash 532dcecf2ab2) is retained. The new default experimental image tag ends in **-p50**, so a rebuild cannot retag the 43-patch image. The running container is not changed by a Git pull. All new paths are off in the baseline profile.
+The new experimental image ends in **-p51**; the benchmarked -p50 image remains separately tagged. The baseline still uses BF16 shared KV and no adaptive/contextual pricing. Patch 0051 retains dynamic verification row caps even when a contextual curve is selected. Contextual target timings remain absolute; the legacy residual target timing adjustment is not added a second time. The opt-in covered variant rejects a curve unless its measured first/last widths enclose the entire proposed allocation interval. Mixed contexts or missing coverage fall back to ordinary adaptive pricing; interpolation inside measured anchors is still allowed. Trace variants record curve selection, range coverage and fallbacks (diagnostic only, not throughput).
+
+The November 29 Spark runs found 256K FP8 shared KV 174.15 vs 164.06 wall TPS at 12K padding/eight streams (three-repetition medians), with 5.31 vs 9.28 GiB reported KV per full window. Context-aware pricing in p50 improved acceptance but regressed concurrent TPS. These are preliminary throughput results, not quality qualification.
+
+New opt-in runner profiles:
+- `fp8-shared-costs`, `fp8-adaptive` and `fp8-shared-pair-256k`: independently isolate pricing/paired decode with 256K FP8 shared KV.
+- `adaptive-context-covered` and `fp8-adaptive-context-covered`: require a separately reviewed matching calibration; ordinary `adaptive-context` and `fp8-adaptive-context` retain cap-aware pricing without strict coverage.
+- `trace-adaptive`, `trace-fp8`, `trace-fp8-adaptive`, `trace-context`, `trace-fp8-context`: diagnostic runs, with context variants requiring a reviewed curve; never compare their TPS to uninstrumented runs. Calibration JSON includes measured width coverage and, when available, context-policy hit/fallback counts.
+- `prefill-fcfs`, `fp8-prefill-fcfs`: expose upstream FCFS chunk scheduling via `PERF_PREFILL_TOKENS` (512/1024/2048/4096/8192); effective chunking depends on the engine and active decoders. `prefill-short` exposes `PERF_PREFILL_SHORT_ROWS` and `PERF_PREFILL_SHORT_BURST`. These are scheduling experiments, not claimed TTFT gains.
+- `PERF_CACHE_MODE` (cold/warm/both/replay), `PERF_EFFORT`, `PERF_SEED` and `PERF_WORKLOAD` (code/prose) make cold-cache and higher-effort runs repeatable. Defaults are unchanged. Summary JSON now includes repetition ranges, output lengths, answers/min, prefill and tail TTFT.
+
+Before GPU testing: run `bash tests/config-test.sh` and `bash scripts/test-engine.sh` (optionally `--host-tests` with the pinned Zig). Then test existing baseline/FP8 quality and independently compare FP8 shared vs FP8 adaptive in A-B-B-A order. Refit context curves for p51 and each KV/kernel combination; do not reuse p50 BF16 curves for FP8. Keep the qualified deployment unchanged until correctness, memory admission and representative long-context workload gates pass.
+
+### P0–P2 development: patches 0044–0050 (historical experiments)
+
+The previously tested 43-patch image (recipe hash 532dcecf2ab2) is retained. The earlier experimental image tag ended in **-p50**; p51 uses a separate tag. The running container is not changed by a Git pull. All new paths are off in the baseline profile.
 
 | Patch | Actual implementation | Gate |
 |---|---|---|
@@ -290,7 +305,7 @@ scripts/perf-run.sh baseline --plan
 scripts/perf-run.sh baseline --execute
 ```
 
-The script pins the tested checkpoint and uses offline fetch mode, port 8889 on loopback, `inkling2-mini-perf` and `tensorfold-inkling2-perf:c4-dc2ca8a-p50`. It refuses execution if the default qualified container is running. It does not stop the qualified container or overwrite its tag. Shared weights are reused read-only. If your cached checkpoint or DFlash2 is missing, prepare it explicitly. Existing explicit .env overrides can still affect non-profile settings; use a fresh worktree and inspect the recorded profile. For authenticated endpoints export API_KEY for benchmark clients. The raw logs remain local; do not publish them if they contain request information.
+The script pins the tested checkpoint and uses offline fetch mode, port 8889 on loopback, `inkling2-mini-perf` and `tensorfold-inkling2-perf:c4-dc2ca8a-p51`. It refuses execution if the default qualified container is running. It does not stop the qualified container or overwrite its tag. Shared weights are reused read-only. If your cached checkpoint or DFlash2 is missing, prepare it explicitly. Existing explicit .env overrides can still affect non-profile settings; use a fresh worktree and inspect the recorded profile. For authenticated endpoints export API_KEY for benchmark clients. The raw logs remain local; do not publish them if they contain request information.
 
 Run quick correctness checks against the isolated endpoint before treating any profile's timing as valid:
 

@@ -48,6 +48,9 @@ def extract(report):
         draft=sum(r.get("drafted") or 0 for r in rows); keep=sum(r.get("accepted") or 0 for r in rows)
         complete=sum(r.get("answer_chars",0)>0 and r.get("finish")=="stop" for r in rows)
         budget_ok=sum(B.budget_state(r)=="within" for r in rows)
+        walls=[r["aggregate_wall_tps"] for r in cell["runs"] if numeric(r.get("aggregate_wall_tps"))]
+        ttfts=[r["ttft_s"] for r in rows if numeric(r.get("ttft_s"))]
+        prompt_lengths=[r["prompt_tokens"] for r in rows if numeric(r.get("prompt_tokens"))]
         cells[key]={"pad":key[0],"streams":key[1],"cache_mode":key[2],
                     "requests":len(rows),"completed":complete,"budget_ok":budget_ok,
                     "aggregate_wall_tps":cell.get("median_wall_tps"),"decode_median":median(rates),
@@ -56,7 +59,18 @@ def extract(report):
                     "acceptance":keep/draft if draft else None,"drafted":draft,"accepted":keep,
                     "tokens_per_round_median":median(r.get("tokens_per_round") for r in rows),
                     "completion_tokens_median":median(r.get("completion_tokens") for r in rows),
-                    "ttft_median_s":cell.get("median_ttft_s"),"cache_ratio":cell.get("median_cache_ratio"),
+                    "reasoning_tokens_median":median(r.get("reasoning_tokens") for r in rows),
+                    "answer_chars_median":median(r.get("answer_chars") for r in rows),
+                    "request_wall_median_s":median(r.get("wall_s") for r in rows),
+                    "batch_wall_median_s":median(r.get("wall_s") for r in cell["runs"]),
+                    "answers_per_min_median":median(r.get("completed_answers_per_min") for r in cell["runs"]),
+                    "wall_tps_repetitions":walls,
+                    "wall_tps_min":min(walls) if walls else None,
+                    "wall_tps_max":max(walls) if walls else None,
+                    "prompt_tokens_max":max(prompt_lengths) if prompt_lengths else None,
+                    "prefill_median_s":median(r.get("prefill_s") for r in rows),
+                    "ttft_median_s":cell.get("median_ttft_s"),"ttft_p95_s":B.percentile(ttfts,.95),
+                    "cache_ratio":cell.get("median_cache_ratio"),
                     **depth_metrics(rows),"rows":rows}
     return config,cells
 
@@ -83,15 +97,22 @@ def compare(before,after,cache_tolerance=.05):
         exact_prompt,same_length,token_match=paired_rows(a["rows"],b["rows"])
         cache_ok=numeric(a["cache_ratio"]) and numeric(b["cache_ratio"]) and abs(a["cache_ratio"]-b["cache_ratio"])<=cache_tolerance
         complete=b["requests"]>0 and b["completed"]==b["requests"] and b["budget_ok"]==b["requests"]
+        baseline_complete=a["requests"]>0 and a["completed"]==a["requests"] and a["budget_ok"]==a["requests"]
         comparable=not diffs and exact_prompt and same_length and cache_ok and a["requests"]==b["requests"] and a["decode_coverage"]==a["requests"] and b["decode_coverage"]==b["requests"]
         comparisons.append({"pad":key[0],"streams":key[1],"cache_mode":key[2],"comparable":comparable,
                             "prompt_hashes_match":exact_prompt,"prompt_lengths_match":same_length,
                             "output_token_hashes_match":token_match,"cache_within_tolerance":cache_ok,
                             "all_completed_and_budget_compliant":complete,
+                            "both_completed_and_budget_compliant":baseline_complete and complete,
                             "decode_median_pct":changed(a["decode_median"],b["decode_median"]),
                             "decode_p10_pct":changed(a["decode_p10"],b["decode_p10"]),
                             "decode_min_pct":changed(a["decode_min"],b["decode_min"]),
-                            "aggregate_wall_pct":changed(a["aggregate_wall_tps"],b["aggregate_wall_tps"])})
+                            "aggregate_wall_pct":changed(a["aggregate_wall_tps"],b["aggregate_wall_tps"]),
+                            "answers_per_min_pct":changed(a["answers_per_min_median"],b["answers_per_min_median"]),
+                            "completion_tokens_median_pct":changed(a["completion_tokens_median"],b["completion_tokens_median"]),
+                            "reasoning_tokens_median_pct":changed(a["reasoning_tokens_median"],b["reasoning_tokens_median"]),
+                            "ttft_p95_pct":changed(a["ttft_p95_s"],b["ttft_p95_s"]),
+                            "batch_wall_pct":changed(a["batch_wall_median_s"],b["batch_wall_median_s"])})
     return {"workload_differences":diffs,"missing_cells":[list(x) for x in aa.keys()-bb.keys()],
             "new_cells":[list(x) for x in bb.keys()-aa.keys()],"comparisons":comparisons,
             "note":"Historical reports without prompt hashes are descriptive only, not exact matched comparisons. A performance result is not full qualification."}

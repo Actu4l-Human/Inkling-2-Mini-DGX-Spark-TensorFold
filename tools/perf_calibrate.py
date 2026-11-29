@@ -12,6 +12,7 @@ import bench_agents as B
 
 VERIFY=re.compile(r"verify rows=(\d+) streams=(\d+) wide=\w+ ms=([0-9.]+)")
 HOLD=re.compile(r"inkperf hold drafter=(dflash2|dspark) streams=(\d+) depth=(\d+) min_pos=(\d+) max_pos=(\d+) ms=([0-9.]+)")
+POLICY=re.compile(r"inkperf context_policy streams=(\d+) min_pos=(\d+) max_pos=(\d+) sampled=(true|false) min_rows=(\d+) max_rows=(\d+) first=(\d+) last=(\d+) covered=(true|false) selected=(true|false) strict=(true|false)")
 GRAPH=re.compile(r"inkperf graph calls=(\d+) hits=(\d+) misses=(\d+) evictions=(\d+)")
 CONTEXT=re.compile(r"inkperf verify streams=(\d+) rows=(\d+) min_pos=(\d+) max_pos=(\d+) sum_pos=(\d+) sampled=(true|false) ms=([0-9.]+)")
 BOUNDS=(4096,8192,16384,32768,65536,131072,262144,524288,1048576,2097152)
@@ -20,7 +21,7 @@ def bucket(pos):
     return next((b for b in BOUNDS if pos<=b),None)
 
 def parse(text,min_samples=8,discard=2,verify_streams=None,max_pos=None):
-    verify=defaultdict(list);hold=defaultdict(list);context=defaultdict(list);graph=[]
+    verify=defaultdict(list);hold=defaultdict(list);context=defaultdict(list);graph=[];policy=defaultdict(lambda: {"calls":0,"selected":0,"covered":0,"selected_outside_anchors":0})
     for line in text.splitlines():
         m=VERIFY.search(line)
         if m:
@@ -40,6 +41,18 @@ def parse(text,min_samples=8,discard=2,verify_streams=None,max_pos=None):
             name=m[1];streams,depth,lo,hi=map(int,m.groups()[1:5]);ms=float(m[6])
             if 1<=streams<=16 and 1<=depth<=7 and 0<ms<10000 and lo<=hi and (max_pos is None or hi<=max_pos):
                 hold[(name,streams,depth)].append(ms)
+        m=POLICY.search(line)
+        if m:
+            streams,lo,hi=map(int,m.groups()[:3])
+            upper=bucket(hi)
+            if upper is not None and (verify_streams is None or streams==verify_streams) and (max_pos is None or hi<=max_pos):
+                key=(streams,upper,m[4]=="true",m[11]=="true",bucket(lo)!=upper)
+                row=policy[key]
+                covered=m[9]=="true";selected=m[10]=="true"
+                row["calls"]+=1
+                row["selected"]+=selected
+                row["covered"]+=covered
+                row["selected_outside_anchors"]+=selected and not covered
         m=GRAPH.search(line)
         if m:
             calls,hits,misses,evictions=map(int,m.groups())
@@ -58,6 +71,15 @@ def parse(text,min_samples=8,discard=2,verify_streams=None,max_pos=None):
     for x in contextual:
         if x["median_ms"] is not None:
             supported[(x["streams"],x["upper"],x["sampled"])].append(x)
+    coverage=[]
+    for (streams,upper,sampled),rows in sorted(supported.items()):
+        widths=[x["rows"] for x in rows]
+        coverage.append({"streams":streams,"upper":upper,"sampled":sampled,
+                         "widths":widths,"first":min(widths),"last":max(widths),
+                         "base_width_measured":streams in widths,
+                         "candidate":len(widths)>=3})
+    policy_rows=[{"streams":s,"upper":u,"sampled":mode,"strict":strict,"mixed_bucket":mixed,**v}
+                 for (s,u,mode,strict,mixed),v in sorted(policy.items())]
     env={}
     chosen=[x for rows in supported.values() if len(rows)>=3 for x in rows]
     if chosen:
@@ -71,7 +93,7 @@ def parse(text,min_samples=8,discard=2,verify_streams=None,max_pos=None):
         # Insufficient observations retain the built-in whole child curve.
         if len({x["streams"] for x in selected})>=2:
             env[key]=",".join(f"{x['streams']}:{x['depth']}:{x['median_ms']:.4f}" for x in selected)
-    return {"verify":v,"holds":h,"contextual_verify":contextual,"graphs":graph,"env_candidates":env,
+    return {"verify":v,"holds":h,"contextual_verify":contextual,"context_coverage":coverage,"context_policy":policy_rows,"graphs":graph,"env_candidates":env,
             "criteria":{"min_samples":min_samples,"discard_per_bucket":discard,"verify_streams":verify_streams,"max_hold_position":max_pos},
             "caveats":["Synchronized diagnostic timings are not end-to-end benchmark TPS.",
                        "Verification widths aggregate observed contexts; use a dedicated workload per calibration.",

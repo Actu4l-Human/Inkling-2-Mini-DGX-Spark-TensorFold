@@ -76,6 +76,16 @@ class PerfTest(unittest.TestCase):
         self.assertEqual(result["env_candidates"]["TF_INKLING2_PERF_CONTEXT_MS"],
                          "8:16384:1:40:140.0000,8:16384:1:48:140.0000,8:16384:1:64:140.0000")
         self.assertNotIn("TF_INKLING2_PERF_CONTEXT_MS",C.parse("\n".join(lines[:10]))["env_candidates"])
+        self.assertEqual(result["context_coverage"][0]["widths"],[40,48,64])
+        self.assertFalse(result["context_coverage"][0]["base_width_measured"])
+
+    def test_context_policy_diagnostics(self):
+        log="inkperf context_policy streams=8 min_pos=12000 max_pos=12500 sampled=true min_rows=8 max_rows=64 first=39 last=48 covered=false selected=true strict=false"
+        log2=log.replace("selected=true strict=false","selected=false strict=true")
+        rows=C.parse(log+"\n"+log2)["context_policy"]
+        self.assertEqual(len(rows),2)
+        self.assertEqual(rows[0]["selected_outside_anchors"],1)
+        self.assertEqual(rows[1]["selected"],0)
 
     def test_phase_label(self):
         text="inkperf kprof phase=verify\n[kprof] 10 launches, 1.0 ms in kernels\n[kprof] 1.0 ms 100.0% 10 calls 100.00 us/call target"
