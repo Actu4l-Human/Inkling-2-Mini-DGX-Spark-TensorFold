@@ -1,0 +1,183 @@
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -401,7 +401,9 @@
+     }
+ 
+     /// One chunk from `l.fill`; true once the prompt's last row is in.
+-    fn chunk(x: *Mini, s: *Stream, l: *Lane) !bool {
++    fn chunk(x: *Mini, s: *Stream, l: *Lane) !bool {
++        const previous_phase = cuda.launch.prof.enter(.prefill);
++        defer cuda.launch.prof.leave(previous_phase);
+         const p = s.prompt();
+         const at = l.fill.?;
+         if (s.isCancelled()) return error.Cancelled;
+@@ -449,17 +451,21 @@
+         return @intCast(h % ring);
+     }
+ 
+-    fn first(ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64 {
++    fn first(ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64 {
++        const previous_phase = cuda.launch.prof.enter(.prefill);
++        defer cuda.launch.prof.leave(previous_phase);
+         const x = self(ptr);
+         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
+         if (position != l.len or l.fill != null) return error.PositionMismatch;
+         const h = x.next;
+         try x.drawRows(l, l.last, 0, 1, position, x.handle(), 0, &.{}, 0);
+         return h;
+     }
+ 
+     /// The first token among the grammar's allowed ones (`mask`: one row of bits).
+-    fn firstMasked(ptr: *anyopaque, s: *Stream, position: u64, mask: []const u32) anyerror!u64 {
++    fn firstMasked(ptr: *anyopaque, s: *Stream, position: u64, mask: []const u32) anyerror!u64 {
++        const previous_phase = cuda.launch.prof.enter(.prefill);
++        defer cuda.launch.prof.leave(previous_phase);
+         const x = self(ptr);
+         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
+         if (position != l.len or l.fill != null) return error.PositionMismatch;
+@@ -476,7 +482,9 @@
+         };
+     }
+ 
+-    fn queue(ptr: *anyopaque, s: *Stream, feed: be.Feed, position: u64) anyerror!u64 {
++    fn queue(ptr: *anyopaque, s: *Stream, feed: be.Feed, position: u64) anyerror!u64 {
++        const previous_phase = cuda.launch.prof.enter(.verify);
++        defer cuda.launch.prof.leave(previous_phase);
+         const x = self(ptr);
+         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
+         const t = try x.value(feed);
+@@ -517,9 +525,12 @@
+         return out[0];
+     }
+ 
+-    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
++    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
++        const previous_phase = cuda.launch.prof.enter(.verify);
++        defer cuda.launch.prof.leave(previous_phase);
+         const x = self(ptr);
+-        const t0: u64 = if (verifyTrace()) clockNs() else 0;
++        const detailed = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_TRACE");
++        const t0: u64 = if (verifyTrace() or detailed) clockNs() else 0;
+         const chains = try x.gpa.alloc(mm.Chain, windows.len);
+         defer x.gpa.free(chains);
+         var total: usize = 0;
+@@ -569,7 +580,23 @@
+         }
+         var got: [round_rows]u32 = undefined;
+         try x.s.synchronize();
+-        if (verifyTrace()) std.log.info("verify rows={d} streams={d} wide={} ms={d:.3}", .{ total, windows.len, wide, @as(f64, @floatFromInt(clockNs() - t0)) / 1e6 });
++        if (verifyTrace()) std.log.info("verify rows={d} streams={d} wide={} ms={d:.3}", .{ total, windows.len, wide, @as(f64, @floatFromInt(clockNs() - t0)) / 1e6 });
++        if (detailed) {
++            var low: u64 = std.math.maxInt(u64);
++            var high: u64 = 0;
++            var positions: u64 = 0;
++            var sampled = false;
++            for (windows, chains) |w, c| {
++                const end = c.p0 + c.tokens.len;
++                low = @min(low, end);
++                high = @max(high, end);
++                positions += end;
++                sampled = sampled or w.stream.sampling != null;
++            }
++            if (windows.len != 0) std.log.info("inkperf verify streams={d} rows={d} min_pos={d} max_pos={d} sum_pos={d} sampled={} ms={d:.3}", .{
++                windows.len, total, low, high, positions, sampled, @as(f64, @floatFromInt(clockNs() - t0)) / 1e6,
++            });
++        }
+         try x.tok.download(ring * 4, std.mem.sliceAsBytes(got[0..total]));
+         if (masked) for (got[0..total]) |t| if (t >= x.vocab()) return error.NoAllowedToken; // a grammar row with no usable score
+         at = 0;
+@@ -585,7 +612,9 @@
+ 
+     /// Each window keeps a prefix of its rows: a cut one's length and conv states roll back to that prefix (the
+     /// backup and the row inputs its verify recorded); the caches' rows past it are written over by later rows.
+-    fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
++    fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
++        const previous_phase = cuda.launch.prof.enter(.rollback);
++        defer cuda.launch.prof.leave(previous_phase);
+         const x = self(ptr);
+         for (windows, paths) |w, path| {
+             const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
+diff --git a/zig/src/cuda/launch.zig b/zig/src/cuda/launch.zig
+--- a/zig/src/cuda/launch.zig
++++ b/zig/src/cuda/launch.zig
+@@ -90,7 +90,22 @@
+ 
+ /// TF_KPROF=1: every uncaptured launch is bracketed by events; per-kernel totals print every TF_KPROF_EVERY launches.
+ /// Debug-only timing (adds event records between kernels); run with TF_INKLING2_GRAPHS=0 to time decode.
+-pub const prof = struct {
++pub const prof = struct {
++    // A phase selector limits event instrumentation to the requested part of
++    // the inference loop. Thread-local scopes restore the caller on error.
++    pub const Phase = enum { all, other, prefill, verify, draft_absorb, draft_hold, draft_read, rollback };
++    threadlocal var phase: Phase = .other;
++    var filter: Phase = .all;
++
++    pub fn enter(next: Phase) Phase {
++        const previous = phase;
++        phase = next;
++        return previous;
++    }
++
++    pub fn leave(previous: Phase) void {
++        phase = previous;
++    }
+     const cap = 8192;
+     var state: enum(u8) { unknown, off, enabled } = .unknown;
+     var evs: [cap * 2]abi.Event = @splat(null);
+@@ -109,9 +124,17 @@
+             if (std.c.getenv("TF_KPROF")) |v| if (v[0] == '1') {
+                 state = .enabled;
+             };
+-            if (std.c.getenv("TF_KPROF_EVERY")) |v| every = std.fmt.parseInt(usize, std.mem.span(v), 10) catch every;
++            if (std.c.getenv("TF_KPROF_EVERY")) |v| every = @max(1, std.fmt.parseInt(usize, std.mem.span(v), 10) catch every);
++            if (std.c.getenv("TF_KPROF_PHASE")) |v| {
++                filter = std.meta.stringToEnum(Phase, std.mem.span(v)) orelse {
++                    std.log.warn("Invalid TF_KPROF_PHASE: disabling kernel profiling", .{});
++                    state = .off;
++                    return false;
++                };
++                std.log.info("inkperf kprof phase={s}", .{@tagName(filter)});
++            }
+         }
+-        return state == .enabled;
++        return state == .enabled and (filter == .all or filter == phase);
+     }
+ 
+     fn timed(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void {
+diff --git a/zig/src/families/inkling2/mini_hybrid.zig b/zig/src/families/inkling2/mini_hybrid.zig
+--- a/zig/src/families/inkling2/mini_hybrid.zig
++++ b/zig/src/families/inkling2/mini_hybrid.zig
+@@ -161,7 +161,9 @@
+         if (e.value) h.df.drafter().release(s) else h.ds.drafter().release(s);
+     }
+ 
+-    fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
++    fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
++        const previous_phase = @import("cuda").launch.prof.enter(.draft_absorb);
++        defer @import("cuda").launch.prof.leave(previous_phase);
+         const h = self(ptr);
+         if (items.len > max_items) return error.DraftTooManyItems;
+         var a: [max_items]dr.Absorb = undefined;
+@@ -181,7 +183,9 @@
+         if (nb > 0) try h.ds.drafter().absorb(b[0..nb]);
+     }
+ 
+-    fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
++    fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
++        const previous_phase = @import("cuda").launch.prof.enter(.draft_hold);
++        defer @import("cuda").launch.prof.leave(previous_phase);
+         const h = self(ptr);
+         if (items.len > max_items) return error.DraftTooManyItems;
+         var a: [max_items]dr.Hold = undefined;
+@@ -219,7 +223,9 @@
+     }
+ 
+     /// Each drafter's streams in one call (one stream sync each, not one a stream).
+-    fn heldFn(ptr: *anyopaque, streams: []const *Stream, out: []const []u32) anyerror!void {
++    fn heldFn(ptr: *anyopaque, streams: []const *Stream, out: []const []u32) anyerror!void {
++        const previous_phase = @import("cuda").launch.prof.enter(.draft_read);
++        defer @import("cuda").launch.prof.leave(previous_phase);
+         const h = self(ptr);
+         if (streams.len > max_items) return error.DraftTooManyItems;
+         var as: [max_items]*Stream = undefined;
