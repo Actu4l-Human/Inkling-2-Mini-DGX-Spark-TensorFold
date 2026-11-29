@@ -66,4 +66,20 @@ class PerfTest(unittest.TestCase):
         self.assertEqual(r["kernels"][0]["calls"],60)
         self.assertAlmostEqual(r["kernels"][0]["share"],.6)
 
+    def test_context_curve_coverage(self):
+        lines=[]
+        for rows in (40,48,64):
+            lines += [f"inkperf verify streams=8 rows={rows} min_pos=12000 max_pos=12500 sum_pos=98000 sampled=true ms=140.0"]*10
+        lines += ["inkperf verify streams=8 rows=40 min_pos=100 max_pos=12000 sum_pos=48000 sampled=true ms=1.0"]*10
+        result=C.parse("\n".join(lines),verify_streams=8)
+        self.assertEqual(len(result["contextual_verify"]),3)
+        self.assertEqual(result["env_candidates"]["TF_INKLING2_PERF_CONTEXT_MS"],
+                         "8:16384:1:40:140.0000,8:16384:1:48:140.0000,8:16384:1:64:140.0000")
+        self.assertNotIn("TF_INKLING2_PERF_CONTEXT_MS",C.parse("\n".join(lines[:10]))["env_candidates"])
+
+    def test_phase_label(self):
+        text="inkperf kprof phase=verify\n[kprof] 10 launches, 1.0 ms in kernels\n[kprof] 1.0 ms 100.0% 10 calls 100.00 us/call target"
+        self.assertEqual(G.analyze(text,skip=0)["phase"],"verify")
+        self.assertEqual(G.analyze(text+"\ninkperf kprof phase=prefill",skip=0)["phase"],"mixed")
+
 if __name__=="__main__":unittest.main()

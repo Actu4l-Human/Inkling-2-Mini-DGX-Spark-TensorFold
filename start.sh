@@ -232,6 +232,8 @@ fi
 ENV_ARGS=()
 while IFS='=' read -r name _; do
   [[ "$name" == TENSORFOLD_API_KEY ]] && continue
+  # Empty calibration overrides deliberately mean no override.
+  if [[ "$name" =~ ^TF_INKLING2_PERF_(VERIFY_MS|CONTEXT_MS|DFLASH_HOLD_MS|DSPARK_HOLD_MS)$ && -z "${!name}" ]]; then continue; fi
   ENV_ARGS+=(-e "$name=${!name}")
 done < <(env | grep -E '^(TENSORFOLD|TF_INKLING2|TF_NVFP4|TF_REASONING|TF_TOOL_CALL)_[A-Z0-9_]+=|^TF_KPROF(_[A-Z0-9_]+)?=|^TF_SHARED_PRICE_LOG=' || true)
 KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; KEY_ARGS=(-e TENSORFOLD_API_KEY); }

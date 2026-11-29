@@ -70,6 +70,17 @@ env -i PATH="$PATH" HOME="$tmp/home" DRAFTER=hybrid DRAFTS=0 bash -eu -c '
 if env -i PATH="$PATH" HOME="$tmp/home" KV_DTYPE=fp8 SHARED_KV=1 bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
   echo 'shared FP8 KV incorrectly accepted' >&2; exit 1
 fi
+env -i PATH="$PATH" HOME="$tmp/home" KV_DTYPE=fp8 SHARED_KV=1 TF_INKLING2_PERF_FP8_PAGES=1 DRAFTER=hybrid bash -eu -c '
+  source "$1"
+  [[ "$TF_INKLING2_SHARED_KV" == 1 && "$TF_INKLING2_PERF_FP8_PAGES" == 1 && "$TF_INKLING2_DRAFT_PAGES" == 1 ]]
+  [[ "$IMAGE" == *-p50 ]]
+' _ "$cfg"
+if env -i PATH="$PATH" HOME="$tmp/home" TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS=8 bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
+  echo 'Invalid wide TC threshold incorrectly accepted' >&2; exit 1
+fi
+if env -i PATH="$PATH" HOME="$tmp/home" TF_INKLING2_PERF_CONTEXT_MS=8:16384:1:40:130 bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
+  echo 'Context curve without adaptive pricing incorrectly accepted' >&2; exit 1
+fi
 cp "$root/.env.hybrid.example" .env
 env -i PATH="$PATH" HOME="$tmp/home" bash -eu -c '
   source "$1"

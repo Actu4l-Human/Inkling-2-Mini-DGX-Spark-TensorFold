@@ -168,7 +168,95 @@ Prefill doesn't depend on the drafter.
 
 ## Unbound-perf — experimental, not qualified
 
-The first 41 engine patches are identical to the qualified source. New patches 0042 and 0043 are prototypes pending real Zig/CUDA build and exactness tests. Do not replace the qualified image or deployment; defaults for the experimental branch use a separate image tag, container, port and state directory. The stable reference is `unbound-next` (qualified source `4312b5d`, documentation/profile freeze plus updated configuration test). No performance gain has yet been demonstrated by the new patches.
+The first 41 engine patches are identical to the qualified source. Patches 0042 and 0043 built successfully on the Spark and adaptive quick/mixed tests passed. Patches 0044–0050 are new experimental prototypes. Do not replace the qualified image or deployment; defaults for the experimental branch use a separate image tag, container, port and state directory. The stable reference is `unbound-next` (qualified source `4312b5d`, documentation/profile freeze plus updated configuration test).
+
+
+### P0–P2 development: patches 0044–0050 (new, unqualified)
+
+The previously tested 43-patch image (recipe hash 532dcecf2ab2) is retained. The new default experimental image tag ends in **-p50**, so a rebuild cannot retag the 43-patch image. The running container is not changed by a Git pull. All new paths are off in the baseline profile.
+
+| Patch | Actual implementation | Gate |
+|---|---|---|
+| 0044 | Phase-selective CUDA event profiling, context positions and sampling mode in verify traces | Diagnostic only |
+| 0045 | Reuse existing grouped W4A4 block-scaled TC experts for wide NVFP4 verification | Opt-in row threshold (16–64); precision-changing |
+| 0046 | Independent W8A8 MXFP8 wide verification dispatch | Opt-in row threshold (16–64); precision-changing |
+| 0047 | Target global FP8 code VMM pages, private dense fp32 scales, complete prefix-scale snapshots, updated alignment and accounting | Opt-in; compare against fixed FP8 |
+| 0048 | Separate native e4m3x2 pair unpack entry for FP8 multi-lane decode attention | Opt-in; intended to preserve fixed-FP8 arithmetic |
+| 0049 | Fused slot-order expert weighted reduction + BF16 rounding + static MLP conv/residual/history | Opt-in; intended exactness |
+| 0050 | Context/active-stream/sampling bucket-specific target costs and per-child adaptive proposal allocation | Opt-in reviewed calibration; mixed-bucket fallback |
+
+These are source prototypes; the 50-patch stack has not been built or qualified on a Spark. Native code/scale sharing in 0047 is intentionally asymmetric: FP8 codes are paged and shared, scales remain dense per slot and copied into snapshots. Compact independently shared scale pages are **not** implemented. 0045/0046 reuse the existing native prompt TC kernels rather than providing newly optimized expert tile kernels. Wide dispatch can change logits both through activation precision and BF16 output rounding, and may produce different tokens at different batch widths. Do not weaken the exactness gate to claim a qualified profile.
+
+#### Build and qualification sequence
+
+Before changing the running server, complete the current test and preserve its reports. From the existing performance worktree:
+
+```bash
+git pull --ff-only
+bash tests/config-test.sh
+bash scripts/test-engine.sh
+# Optional with the pinned host Zig compiler:
+bash scripts/test-engine.sh --host-tests
+
+# First confirm 50-patch baseline behavior, all new controls off.
+PERF_STREAMS=1,8 PERF_PADS=0,12000 PERF_REPS=1 scripts/perf-run.sh baseline --execute
+
+API_URL=http://127.0.0.1:8889 python3 tools/validate.py \
+  --container-name inkling2-mini-perf --profile quick \
+  --output validation/perf/quick-p50-baseline.json
+```
+
+For any exactness-preserving candidate, run the same quick qualification and mixed-agent check before promotion. The final candidate must pass the full 16-check qualification and matched A/B performance tests. Keep the 41-patch branch unchanged. Wide TC or FP8 precision changes must be labeled as distinct numerical profiles; failed token exactness is not a successful optimization of the original numerical profile. The benchmark runner now exits nonzero on incomplete/budget-invalid/nonmeasured normal workloads, but intentionally permits diagnostic truncation.
+
+#### Isolated kernel experiments
+
+```bash
+export PERF_STREAMS=4,8 PERF_PADS=0,12000 PERF_REPS=2
+scripts/perf-run.sh fused-moe --execute
+scripts/perf-run.sh wide-nvfp4 --execute
+scripts/perf-run.sh wide-mxfp8 --execute
+# Only combine after individual experiments:
+scripts/perf-run.sh wide-tc --execute
+scripts/perf-run.sh wide-tc-fused --execute
+```
+
+PERF_TC_MIN_ROWS controls the wide threshold (default 32). Precision-changing profiles may fail existing exactness checks even when the model is usable; keep all controls off for the known numeric baseline. The fused reduction/conv path retains the original intermediate BF16 round, does not change the expert gate/up math, and records rounded inputs in the rollback history.
+
+#### FP8 code-page experiments
+
+```bash
+export PERF_STREAMS=8 PERF_PADS=12000 PERF_REPS=2
+scripts/perf-run.sh fp8-fixed --execute
+scripts/perf-run.sh fp8-shared-32k --execute
+scripts/perf-run.sh fp8-fixed-pair --execute
+scripts/perf-run.sh fp8-shared-pair --execute
+# Only after matched 32K tests and qualification:
+scripts/perf-run.sh fp8-shared --execute
+```
+
+The FP8 shared profile needs both SHARED_KV=1 and TF_INKLING2_PERF_FP8_PAGES=1. Native memory accounting remains authoritative; the launcher reserves extra fixed scale storage in its estimate. Test the boundaries around 16,384 code positions per 2 MiB page and warm prefix reuse beyond them. Validate long-context, forced reasoning close, vision, tool calls and snapshot eviction. A single DP engine has no guarantee of eight full 256K windows.
+
+#### Phase and context calibration
+
+```bash
+PERF_STREAMS=8 PERF_PADS=12000 PERF_TOKENS=1024 PERF_BUDGET=128 PERF_REPS=1 \
+  scripts/perf-run.sh kprof-verify --execute
+python3 tools/perf_kernels.py "$(ls -t validation/perf/kprof-verify-*.log | head -1)" \
+  --expect-phase verify --skip-windows 0 --json-out validation/perf/p50-target-kernels.json
+
+PERF_STREAMS=8 PERF_PADS=12000 PERF_TOKENS=1024 PERF_BUDGET=128 PERF_REPS=1 \
+  scripts/perf-run.sh trace --execute
+python3 tools/perf_calibrate.py "$(ls -t validation/perf/trace-*.log | head -1)" \
+  --verify-streams 8 --context-only --json-out validation/perf/p50-context.json
+# Inspect candidate data before use; optional jq extraction, not sourcing a file:
+export PERF_CONTEXT_MS="$(jq -er '.env_candidates.TF_INKLING2_PERF_CONTEXT_MS' validation/perf/p50-context.json)"
+scripts/perf-run.sh adaptive-context --execute
+```
+
+Run separate kprof-prefill, kprof-hold, kprof-absorb, kprof-read and kprof-rollback profiles as needed. A selected phase has fewer launches; PERF_KPROF_EVERY can be reduced to produce more complete windows. Profiling disables CUDA graphs, so timing is diagnostic. Trace costs include the synchronized target verification boundary, and new context curves require at least three observed widths in a group. They use bounded ratios relative to baseline prices, interpolate rather than replace isolated widths, and retain monotone estimated prices. Calibration identity: active count, maximum-context bucket (4096, 8192, 16384, ...), sampled/greedy mode. A batch spanning multiple buckets uses the old policy. Adaptive-context intentionally disables online row learning and global verification overrides; a separate adaptive-calibrated profile accepts explicitly reviewed PERF_VERIFY_MS, PERF_DFLASH_HOLD_MS, PERF_DSPARK_HOLD_MS for legacy experiments. Do not apply the prior 43-patch sparse timing files as new context curves.
+
+The latest 43-patch experiments completed normally: adaptive quick 10/10, mixed 16/16; eight-lane median decode about 35.76 (short) and 25.33 (12K), similar to static shared costs (35.62 / 25.28). Adaptive-learn regressed aggregate throughput and worst-lane TPS; LRU showed no clear improvement. Neither is promoted. Kernel profiling (mixed phases) found substantial NVFP4 expert and attention cost, motivating the above prototypes. These measurements do not establish the new patch speeds.
+
 
 ### Development tracks
 
@@ -179,8 +267,8 @@ The first 41 engine patches are identical to the qualified source. New patches 0
 | P0 | Separate drafter costs | Prototype: per-hybrid-child hold curve, added for the actual group of proposed neural drafts; fallback to native policy when metadata is absent |
 | P1 | Adaptive verification/hold depth | Prototype: optimize proposal-prefix expected tokens/ms against measured target row costs and both hold curves; preserve target verifier and mandatory rows; periodic upstream-policy exploration |
 | P1 | CUDA graph optimization | Prototype: exact-key LRU vs FIFO with hit/miss/eviction counters; no fake/padded rows |
-| P1 | FP8 shared KV paging | Development groundwork only: geometry/scale-plane study and matched fixed-FP8/fixed-BF16/shared-BF16 profiles; actual FP8 VMM page, scale ownership, rollback and ledger integration not implemented |
-| P2 | NVFP4/MXFP8 fused decode | Development groundwork only: kernel hot-spot parser, native/generic decode, existing K/V fusion and PDL A/B profiles; new fused kernels not implemented |
+| P1 | FP8 shared KV paging | 0047 prototype: shared code planes and dense private scale snapshots; compact shared scale pages remain outstanding |
+| P2 | NVFP4/MXFP8 fused decode | 0045/0046 wide TC dispatch and 0049 fused MoE/convolution prototype; independent numerical/accuracy and throughput validation pending |
 
 The adaptive proposal allocator is a greedy prefix search, not a global optimum or a guarantee of fairness. It uses the existing acceptance estimates and independent child hold costs; it does not alter target sampling, acceptance or commit/rollback. It is enabled only for hybrid lanes with valid price data, positive shared prices and no explicit shared-confidence policy. Missing or unsupported metadata falls back to upstream allocation. The original verifier can trim proposed rows. All choices remain subject to exactness tests. Online learning uses TensorFold's existing row residual machinery; it is not an independently learned per-context target kernel model.
 
@@ -202,7 +290,7 @@ scripts/perf-run.sh baseline --plan
 scripts/perf-run.sh baseline --execute
 ```
 
-The script pins the tested checkpoint and uses offline fetch mode, port 8889 on loopback, `inkling2-mini-perf` and `tensorfold-inkling2-perf:c4-dc2ca8a`. It refuses execution if the default qualified container is running. It does not stop the qualified container or overwrite its tag. Shared weights are reused read-only. If your cached checkpoint or DFlash2 is missing, prepare it explicitly. Existing explicit .env overrides can still affect non-profile settings; use a fresh worktree and inspect the recorded profile. For authenticated endpoints export API_KEY for benchmark clients. The raw logs remain local; do not publish them if they contain request information.
+The script pins the tested checkpoint and uses offline fetch mode, port 8889 on loopback, `inkling2-mini-perf` and `tensorfold-inkling2-perf:c4-dc2ca8a-p50`. It refuses execution if the default qualified container is running. It does not stop the qualified container or overwrite its tag. Shared weights are reused read-only. If your cached checkpoint or DFlash2 is missing, prepare it explicitly. Existing explicit .env overrides can still affect non-profile settings; use a fresh worktree and inspect the recorded profile. For authenticated endpoints export API_KEY for benchmark clients. The raw logs remain local; do not publish them if they contain request information.
 
 Run quick correctness checks against the isolated endpoint before treating any profile's timing as valid:
 
@@ -254,7 +342,7 @@ scripts/perf-run.sh fp8-fixed --execute
 scripts/perf-run.sh bf16-shared-32k --execute
 ```
 
-Existing fixed FP8 uses 128 e4m3 bytes plus a separate 4-byte scale per head/position; BF16 uses 256 bytes. With 2 MiB pages, BF16 code planes map 8192 positions/page, FP8 codes 16384, and fp32 scale planes 524288. Paging every scale plane independently can be wasteful for short contexts. The geometry tool models separate-page scales versus a dense-scale lower-bound alternative for the target's 128 global K/V planes. It excludes sliding/DSpark rings, ledger scratch, zero pages, physical COW and snapshot overhead; it is not an admission estimate. Actual FP8 shared support remains gated: `KV_DTYPE=fp8 SHARED_KV=1` is still rejected. Implement byte-stride-aware alignment and page indexing, a compact scale ownership scheme, paired code/scale snapshots and COW, zero-page safety, scale rollback and the full ledger accounting before enabling it. Validate page-boundary writes, snapshot sharing/reuse and eviction, long-context retrieval, exactness relative to fixed FP8 (not BF16), and memory admission under mixed requests. P2 kernel candidates will be selected using measured hotspot shares rather than adding speculative fusions before hardware profiling.
+Existing fixed FP8 uses 128 e4m3 bytes plus a separate 4-byte scale per head/position; BF16 uses 256 bytes. With 2 MiB pages, BF16 code planes map 8192 positions/page, FP8 codes 16384, and fp32 scale planes 524288. Paging every scale plane independently can be wasteful for short contexts. The geometry tool models separate-page scales versus a dense-scale lower-bound alternative for the target's 128 global K/V planes. It excludes sliding/DSpark rings, ledger scratch, zero pages, physical COW and snapshot overhead; it is not an admission estimate. FP8 shared support is experimental and requires `TF_INKLING2_PERF_FP8_PAGES=1` in addition to `KV_DTYPE=fp8 SHARED_KV=1`. 0047 implements code-plane stride/alignment, paired snapshot code ownership plus dense scale copies and fixed scale accounting. Compact shared scale ownership remains future work. Verify code-page COW and scale restoration before relying on it. Validate page-boundary writes, snapshot sharing/reuse and eviction, long-context retrieval, exactness relative to fixed FP8 (not BF16), and memory admission under mixed requests. P2 kernel candidates will be selected using measured hotspot shares rather than adding speculative fusions before hardware profiling.
 
 ## Unbound-next branch (qualified baseline)
 

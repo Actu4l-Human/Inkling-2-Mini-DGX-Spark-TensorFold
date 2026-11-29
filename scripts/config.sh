@@ -50,7 +50,7 @@ XGRAMMAR_REF=97787376faee5ed8466cfad57c99855e4ce2f6aa
 # with PTX ISA 9.2's native cvt instructions on sm_121a (nvcc 13.2+). NATIVE_FP_DECODE=0 builds the generic decode.
 NATIVE_FP_DECODE="${NATIVE_FP_DECODE:-1}"
 TF_TAG="c4-${TF_REF:0:7}"
-IMAGE="${IMAGE:-tensorfold-inkling2-perf:${TF_TAG}}"
+IMAGE="${IMAGE:-tensorfold-inkling2-perf:${TF_TAG}-p50}"
 image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
     cat patches/*.patch 2>/dev/null
@@ -97,12 +97,25 @@ if [[ "$DSPARK" == 1 ]]; then
   export TF_INKLING2_SHARED_COSTS="${TF_INKLING2_SHARED_COSTS:-0}"
 fi
 # Experimental knobs are disabled unless explicitly selected.
-for _perf_key in TF_INKLING2_PERF_ADAPTIVE TF_INKLING2_PERF_LEARN_ROWS TF_INKLING2_PERF_GRAPH_LRU TF_INKLING2_PERF_TRACE; do
+for _perf_key in TF_INKLING2_PERF_ADAPTIVE TF_INKLING2_PERF_LEARN_ROWS TF_INKLING2_PERF_GRAPH_LRU TF_INKLING2_PERF_TRACE TF_INKLING2_PERF_FP8_PAGES TF_INKLING2_PERF_FP8_ATTN_PAIR TF_INKLING2_PERF_MOE_CONV_FUSED; do
   _perf_value="${!_perf_key:-0}"
   [[ "$_perf_value" =~ ^[01]$ ]] || { echo "$_perf_key must be 0 or 1" >&2; exit 1; }
   export "$_perf_key=$_perf_value"
 done
 unset _perf_key _perf_value
+for _perf_key in TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS TF_INKLING2_PERF_MXFP8_TC_MIN_ROWS; do
+  _perf_value="${!_perf_key:-0}"
+  [[ "$_perf_value" =~ ^(0|1[6-9]|[2-5][0-9]|6[0-4])$ ]] || { echo "$_perf_key must be 0 or 16..64" >&2; exit 1; }
+  export "$_perf_key=$_perf_value"
+done
+unset _perf_key _perf_value
+if [[ -n "${TF_INKLING2_PERF_CONTEXT_MS:-}" ]]; then
+  [[ "$TF_INKLING2_PERF_ADAPTIVE" == 1 && "$TF_INKLING2_PERF_LEARN_ROWS" == 0 && -z "${TF_INKLING2_PERF_VERIFY_MS:-}" ]] || {
+    echo "Context curves require adaptive pricing, no row learning and no global verify override" >&2; exit 1; }
+fi
+if [[ -n "${TF_KPROF_PHASE:-}" ]]; then
+  [[ "$TF_KPROF_PHASE" =~ ^(all|other|prefill|verify|draft_absorb|draft_hold|draft_read|rollback)$ ]] || { echo "Invalid TF_KPROF_PHASE" >&2; exit 1; }
+fi
 export TF_INKLING2_PERF_SHARED_DEPTH="${TF_INKLING2_PERF_SHARED_DEPTH:-0}"
 [[ "$TF_INKLING2_PERF_SHARED_DEPTH" =~ ^[0-7]$ ]] || { echo "TF_INKLING2_PERF_SHARED_DEPTH must be 0..7" >&2; exit 1; }
 if [[ "$TF_INKLING2_PERF_ADAPTIVE" == 1 ]]; then
@@ -144,18 +157,24 @@ export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-9}"
 KV_DTYPE="${KV_DTYPE:-fp8}"
 # Optional explicit prompt-cache size; empty keeps engine auto sizing.
 PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-}"
-# SHARED_KV=1 (patch 0037, bf16 KV only): the 8 whole-cache visits live on 2 MiB pages leased per request from one pool
+# SHARED_KV=1 (0037 BF16, 0047 gated FP8 code pages with dense scales): the 8 whole-cache visits live on 2 MiB pages leased per request from one pool
 # instead of a full CONTEXT window reserved per stream at startup, so PARALLEL x CONTEXT may exceed the memory (8 x 262,144
 # bf16 with a 20 GiB prompt cache); a request waits when the pool cannot hold its window. With a DSpark head loaded its
 # global ring is leased the same way (TF_INKLING2_DRAFT_PAGES=1, patch 0038). Prompt-cache snapshots share whole pages.
 SHARED_KV="${SHARED_KV:-0}"
 [[ "$SHARED_KV" =~ ^[01]$ ]] || { echo "SHARED_KV is 0 or 1, not $SHARED_KV" >&2; exit 1; }
 if [[ "$SHARED_KV" == 1 ]]; then
-  [[ "$KV_DTYPE" == bf16 ]] || { echo "SHARED_KV=1 needs KV_DTYPE=bf16" >&2; exit 1; }
+  [[ "$KV_DTYPE" == bf16 || ( "$KV_DTYPE" == fp8 && "$TF_INKLING2_PERF_FP8_PAGES" == 1 ) ]] || { echo "Shared FP8 KV requires TF_INKLING2_PERF_FP8_PAGES=1 (experimental)" >&2; exit 1; }
   export TF_INKLING2_SHARED_KV=1
   if [[ "$DSPARK" == 1 ]]; then export TF_INKLING2_DRAFT_PAGES="${TF_INKLING2_DRAFT_PAGES:-1}"; fi
 else
   export TF_INKLING2_SHARED_KV=0
+fi
+if [[ "$TF_INKLING2_PERF_FP8_PAGES" == 1 && ( "$KV_DTYPE" != fp8 || "$SHARED_KV" != 1 ) ]]; then
+  echo "FP8 page experiment needs KV_DTYPE=fp8 SHARED_KV=1" >&2; exit 1
+fi
+if [[ "$TF_INKLING2_PERF_FP8_ATTN_PAIR" == 1 && ( "$KV_DTYPE" != fp8 || "$NATIVE_FP_DECODE" != 1 ) ]]; then
+  echo "FP8 attention pair experiment needs FP8 KV and native FP decode" >&2; exit 1
 fi
 # FP8 attention projections (patch 0012; lossy, the engine's default is off): half the attention weight bytes, decode
 # about +22% at one stream. Teacher-forced top-1 agreement with bf16 98.26% (fp8 KV alone 98.52%).
@@ -191,7 +210,14 @@ kv_gib() {
 mem_need_gib() {
   local ctx=${1:-$CONTEXT} streams=$PARALLEL
   [[ "$SHARED_KV" == 1 ]] && streams=1   # leased per request: one full window must fit, the rest waits for pages
-  echo $(( WEIGHTS_GIB + streams * $(kv_gib "$ctx") + 4 + MEM_FLOOR_GIB ))
+  local scale_gib=0
+  if [[ "$SHARED_KV" == 1 && "$KV_DTYPE" == fp8 ]]; then
+    # Conservative startup estimate: reserve full private FP32 scales for every
+    # slot (128 global K/V planes on Mini). Native allocation/ledger remain authoritative.
+    local ring=$(( (ctx + MAX_TOKENS + 32768 + 32767) / 32768 * 32768 ))
+    scale_gib=$(( (PARALLEL * ring * 128 * 4 + 1073741823) / 1073741824 ))
+  fi
+  echo $(( WEIGHTS_GIB + streams * $(kv_gib "$ctx") + scale_gib + 4 + MEM_FLOOR_GIB ))
 }
 MEM_NEED_GIB="${MEM_NEED_GIB:-}"
 MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-$TENSORFOLD_MEMORY_RESERVE_GIB}"

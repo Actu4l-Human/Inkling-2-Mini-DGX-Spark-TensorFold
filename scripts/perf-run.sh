@@ -6,7 +6,7 @@ profile="${1:-baseline}"
 execute="${2:---plan}"
 [[ $# -le 2 && ( "$execute" == --plan || "$execute" == --execute ) ]] || { echo "Usage: $0 PROFILE [--plan|--execute]" >&2; exit 2; }
 export PERF_PROFILE="$profile"
-export IMAGE=tensorfold-inkling2-perf:c4-dc2ca8a CONTAINER_NAME=inkling2-mini-perf
+export IMAGE=tensorfold-inkling2-perf:c4-dc2ca8a-p50 CONTAINER_NAME=inkling2-mini-perf
 export STATE_DIR="${PERF_STATE_DIR:-$HOME/.local/state/inkling2-mini-perf}"
 export HOST=127.0.0.1 PORT="${PERF_PORT:-8889}"
 export MODEL_VARIANT=unbound HF_REVISION=14d5c3e1ced6140d2f150feb74e4c60f65be7bf5 MODEL_FETCH=0 DRAFTER_FETCH=0
@@ -24,12 +24,25 @@ export TF_INKLING2_DFLASH2_MAX_PROMPT=2048 TF_INKLING2_DFLASH2_FOLLOW_MAX=4096
 export TF_INKLING2_PERF_ADAPTIVE=0 TF_INKLING2_PERF_LEARN_ROWS=0 TF_INKLING2_PERF_GRAPH_LRU=0 TF_INKLING2_PERF_TRACE=0
 export TF_INKLING2_PERF_SHARED_DEPTH=0 TF_INKLING2_VERIFY_TRACE=0 TF_SHARED_PRICE_LOG=0 TF_KPROF=0
 export TF_INKLING2_PDL=0 NATIVE_FP_DECODE=1
+export TF_INKLING2_PERF_FP8_PAGES=0 TF_INKLING2_PERF_FP8_ATTN_PAIR=0 TF_INKLING2_PERF_MOE_CONV_FUSED=0
+export TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS=0 TF_INKLING2_PERF_MXFP8_TC_MIN_ROWS=0
+export TF_INKLING2_PERF_CONTEXT_MS="" TF_KPROF_PHASE=all
+# Keep these isolated so a prior calibration cannot silently contaminate baseline.
+export TF_INKLING2_PERF_VERIFY_MS="" TF_INKLING2_PERF_DFLASH_HOLD_MS="" TF_INKLING2_PERF_DSPARK_HOLD_MS=""
 case "$profile" in
   baseline) ;;
   shared-costs) export TF_INKLING2_SHARED_COSTS=1 ;;
   learn) export TF_INKLING2_SHARED_COSTS=1 TF_INKLING2_PERF_LEARN_ROWS=1 ;;
   adaptive) export TF_INKLING2_SHARED_COSTS=1 TF_INKLING2_PERF_ADAPTIVE=1 ;;
   adaptive-learn) export TF_INKLING2_SHARED_COSTS=1 TF_INKLING2_PERF_ADAPTIVE=1 TF_INKLING2_PERF_LEARN_ROWS=1 ;;
+  adaptive-context)
+    : "${PERF_CONTEXT_MS:?Set reviewed PERF_CONTEXT_MS from new contextual trace report}"
+    export TF_INKLING2_SHARED_COSTS=1 TF_INKLING2_PERF_ADAPTIVE=1 TF_INKLING2_PERF_CONTEXT_MS="$PERF_CONTEXT_MS" ;;
+  adaptive-calibrated)
+    export TF_INKLING2_SHARED_COSTS=1 TF_INKLING2_PERF_ADAPTIVE=1
+    export TF_INKLING2_PERF_VERIFY_MS="${PERF_VERIFY_MS:-}"
+    export TF_INKLING2_PERF_DFLASH_HOLD_MS="${PERF_DFLASH_HOLD_MS:-}"
+    export TF_INKLING2_PERF_DSPARK_HOLD_MS="${PERF_DSPARK_HOLD_MS:-}" ;;
   adaptive-lru) export TF_INKLING2_SHARED_COSTS=1 TF_INKLING2_PERF_ADAPTIVE=1 TF_INKLING2_PERF_LEARN_ROWS=1 TF_INKLING2_PERF_GRAPH_LRU=1 ;;
   lru) export TF_INKLING2_PERF_GRAPH_LRU=1 ;;
   depth-3) export TF_INKLING2_PERF_SHARED_DEPTH=3 ;;
@@ -41,28 +54,47 @@ case "$profile" in
   bf16-fixed) export CONTEXT=32768 KV_DTYPE=bf16 SHARED_KV=0 TF_INKLING2_DRAFT_PAGES=0 ;;
   fp8-fixed) export CONTEXT=32768 KV_DTYPE=fp8 SHARED_KV=0 TF_INKLING2_DRAFT_PAGES=0 ;;
   bf16-shared-32k) export CONTEXT=32768 ;;
+  fp8-shared-32k) export CONTEXT=32768 KV_DTYPE=fp8 TF_INKLING2_PERF_FP8_PAGES=1 ;;
+  fp8-shared) export KV_DTYPE=fp8 TF_INKLING2_PERF_FP8_PAGES=1 ;;
+  fp8-fixed-pair) export CONTEXT=32768 KV_DTYPE=fp8 SHARED_KV=0 TF_INKLING2_DRAFT_PAGES=0 TF_INKLING2_PERF_FP8_ATTN_PAIR=1 ;;
+  fp8-shared-pair) export CONTEXT=32768 KV_DTYPE=fp8 TF_INKLING2_PERF_FP8_PAGES=1 TF_INKLING2_PERF_FP8_ATTN_PAIR=1 ;;
+  wide-nvfp4) export TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS="${PERF_TC_MIN_ROWS:-32}" ;;
+  wide-mxfp8) export TF_INKLING2_PERF_MXFP8_TC_MIN_ROWS="${PERF_TC_MIN_ROWS:-32}" ;;
+  wide-tc) export TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS="${PERF_TC_MIN_ROWS:-32}" TF_INKLING2_PERF_MXFP8_TC_MIN_ROWS="${PERF_TC_MIN_ROWS:-32}" ;;
+  fused-moe) export TF_INKLING2_PERF_MOE_CONV_FUSED=1 ;;
+  wide-tc-fused) export TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS="${PERF_TC_MIN_ROWS:-32}" TF_INKLING2_PERF_MXFP8_TC_MIN_ROWS="${PERF_TC_MIN_ROWS:-32}" TF_INKLING2_PERF_MOE_CONV_FUSED=1 ;;
   kernel-unfused) export TF_INKLING2_DECODE_KV_CONV_PREP=0 ;;
   kernel-pdl) export TF_INKLING2_PDL=1 ;;
   kernel-generic) export NATIVE_FP_DECODE=0 ;;
   trace) export TF_INKLING2_SHARED_COSTS=1 TF_INKLING2_PERF_TRACE=1 TF_INKLING2_VERIFY_TRACE=1 TF_SHARED_PRICE_LOG=1 ;;
-  kprof) export TF_KPROF=1 TF_KPROF_EVERY=20000 TF_INKLING2_GRAPHS=0 TF_INKLING2_WIDE_GRAPHS=0 ;;
+  kprof|kprof-verify|kprof-prefill|kprof-hold|kprof-absorb|kprof-read|kprof-rollback)
+    export TF_KPROF=1 TF_KPROF_EVERY="${PERF_KPROF_EVERY:-10000}" TF_INKLING2_GRAPHS=0 TF_INKLING2_WIDE_GRAPHS=0
+    case "$profile" in
+      kprof-verify) export TF_KPROF_PHASE=verify ;;
+      kprof-prefill) export TF_KPROF_PHASE=prefill ;;
+      kprof-hold) export TF_KPROF_PHASE=draft_hold ;;
+      kprof-absorb) export TF_KPROF_PHASE=draft_absorb ;;
+      kprof-read) export TF_KPROF_PHASE=draft_read ;;
+      kprof-rollback) export TF_KPROF_PHASE=rollback ;;
+    esac ;;
   *) echo "Unknown profile: $profile" >&2; exit 2 ;;
 esac
 # TF_INKLING2_VERIFY_TRACE historically tests the leading byte, but the
 # kernel and draft profilers may test presence, not value. Do not pass off keys.
 [[ "$TF_INKLING2_VERIFY_TRACE" == 1 ]] || unset TF_INKLING2_VERIFY_TRACE
-[[ "$TF_KPROF" == 1 ]] || unset TF_KPROF
+[[ "$TF_KPROF" == 1 ]] || unset TF_KPROF TF_KPROF_PHASE TF_KPROF_EVERY
 [[ "$TF_SHARED_PRICE_LOG" == 1 ]] || unset TF_SHARED_PRICE_LOG
 export API_URL="http://127.0.0.1:$PORT"
 streams="${PERF_STREAMS:-1,4,8}"; pads="${PERF_PADS:-0,12000}"; reps="${PERF_REPS:-2}"; tokens="${PERF_TOKENS:-8192}"
-if [[ "$profile" == trace || "$profile" == kprof ]]; then
+if [[ "$profile" == trace || "$profile" == kprof* ]]; then
   streams="${PERF_STREAMS:-4,8}"; pads="${PERF_PADS:-0,12000}"; reps="${PERF_REPS:-1}"; tokens="${PERF_TOKENS:-512}"
 fi
 # Fixed caps keep short profiling requests legal.
 budget="${PERF_BUDGET:-1024}"
-if [[ "$profile" == trace || "$profile" == kprof ]]; then budget="${PERF_BUDGET:-128}"; fi
+if [[ "$profile" == trace || "$profile" == kprof* ]]; then budget="${PERF_BUDGET:-128}"; fi
 echo "Profile=$profile  container=$CONTAINER_NAME  image=$IMAGE  endpoint=$API_URL"
 echo "Workload streams=$streams pads=$pads reps=$reps tokens=$tokens budget=$budget"
+echo "Context=$CONTEXT KV=$KV_DTYPE shared=$SHARED_KV NVTC=$TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS MXTC=$TF_INKLING2_PERF_MXFP8_TC_MIN_ROWS fused=$TF_INKLING2_PERF_MOE_CONV_FUSED phase=${TF_KPROF_PHASE:-none}"
 if [[ "$execute" == --plan ]]; then
   echo "Plan only. Stop the qualified server manually after its benchmark finishes, then use --execute."
   exit 0
@@ -78,7 +110,7 @@ mkdir -p "$(dirname "$out")"
 {
   printf 'repo_commit=%s\n' "$(git rev-parse HEAD)"
   printf 'image_id=%s\n' "$(docker inspect -f '{{.Image}}' "$CONTAINER_NAME")"
-  env | LC_ALL=C sort | grep -E '^(PERF_PROFILE|MODEL_VARIANT|HF_REVISION|CONTEXT|PARALLEL|MAX_TOKENS|DRAFTER|KV_DTYPE|SHARED_KV|PROMPT_CACHE_GIB|TF_INKLING2_[A-Z0-9_]+|TF_KPROF|TF_SHARED_PRICE_LOG|NATIVE_FP_DECODE)='
+  env | LC_ALL=C sort | grep -E '^(PERF_PROFILE|MODEL_VARIANT|HF_REVISION|CONTEXT|PARALLEL|MAX_TOKENS|DRAFTER|KV_DTYPE|SHARED_KV|PROMPT_CACHE_GIB|TF_INKLING2_[A-Z0-9_]+|TF_KPROF(_[A-Z0-9_]+)?|TF_SHARED_PRICE_LOG|NATIVE_FP_DECODE)='
 } > "$out.profile"
 docker logs "$CONTAINER_NAME" > "$out.startup.log" 2>&1
 set +e
@@ -92,3 +124,13 @@ if (( rc != 0 )); then exit "$rc"; fi
 python3 tools/perf_report.py "$out.json" --json-out "$out.summary.json"
 echo "Report: $out.json; trace: $out.log"
 echo "The isolated performance server remains running; stop it with ./stop.sh from this worktree."
+# Diagnostics deliberately truncate; performance experiments must complete.
+if [[ "$profile" != trace && "$profile" != kprof* ]]; then
+  python3 - "$out.summary.json" <<'PY'
+import json, sys
+rows=json.load(open(sys.argv[1]))["reports"][0]["cells"]
+if not rows or any(c["requests"] <= 0 or c["completed"] != c["requests"] or c["budget_ok"] != c["requests"] or c["decode_coverage"] != c["requests"] for c in rows):
+    print("Performance workload did not pass completion/budget/telemetry gates", file=sys.stderr)
+    sys.exit(1)
+PY
+fi
