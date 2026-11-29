@@ -180,7 +180,7 @@ diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
 diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_drafts.zig
 --- a/zig/src/core/lanes/shared_drafts.zig
 +++ b/zig/src/core/lanes/shared_drafts.zig
-@@ -59,7 +59,25 @@
+@@ -59,7 +59,31 @@
          return;
      }
      const paired = e.rule.sharedPrice(live, sampled);
@@ -190,10 +190,16 @@ diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_dr
 +    const adaptive = blk: {
 +        if (e.cfg.granted_depth or e.cfg.draft_confidence != null or e.cfg.shared_costs.empty()) break :blk null;
 +        var on = false;
++        var explore = false;
 +        for (plans, neural) |p, is_neural| {
-+            if (is_neural and p.stream.perf_drafter != 0) on = true;
++            if (is_neural and p.stream.perf_drafter != 0) {
++                on = true;
++                // Periodically leave proposal depth to the upstream rule.
++                // The target verifier remains free to reject these probes.
++                if (p.stream.rounds % 64 == 1) explore = true;
++            }
 +        }
-+        if (!on) break :blk null;
++        if (!on or explore) break :blk null;
 +        const prof = @import("perf_shared.zig");
 +        const profiles = try a.alloc(prof.Profile, plans.len);
 +        for (plans, profiles) |p, *profile| profile.* = .{ .group = p.stream.perf_drafter, .costs = p.stream.perf_hold_costs };

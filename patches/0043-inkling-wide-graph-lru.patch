@@ -1,0 +1,99 @@
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -35,5 +35,6 @@
+ const WideGraph = struct {
+     key: WideGraphKey,
+     exec: cuda.graph.Exec,
++    last_used: u64 = 0,
+ };
+ const wide_graph_cap = 64;
+@@ -184,3 +185,6 @@
+     wide_graphs: [wide_graph_cap]?WideGraph = @splat(null),
+     wide_graph_next: usize = 0,
++    wide_graph_calls: u64 = 0,
++    wide_graph_hits: u64 = 0,
++    wide_graph_evictions: u64 = 0,
+     graphed: bool = true,
+@@ -520,24 +524,32 @@
+         if (wideGraphsOn()) {
+-            const key: WideGraphKey = .{
+-                .rows = @intCast(rows),
+-                .streams = @intCast(r.streams),
+-                .n_tiles = @intCast(r.n_tiles),
+-                .hist_on = m.hist_on,
+-                .lazy = m.lazyFor(heads),
+-                .taps_on = m.taps_on,
+-            };
+-            for (&m.wide_graphs) |*wg| {
+-                if (wg.*) |*e| {
+-                    if (std.meta.eql(e.key, key)) {
+-                        try e.exec.launchOn(s);
+-                        if (m.lazyFor(heads)) try m.lazyTrace(s, heads);
+-                        return;
+-                    }
+-                }
+-            }
+-            const exec = try m.capture(k, s, &r);
+-            const idx = m.wide_graph_next % wide_graph_cap;
+-            m.wide_graph_next +%= 1;
+-            if (m.wide_graphs[idx]) |*old| old.exec.deinit();
+-            m.wide_graphs[idx] = .{ .key = key, .exec = exec };
++            m.wide_graph_calls +%= 1;
++            const key: WideGraphKey = .{
++                .rows = @intCast(rows),
++                .streams = @intCast(r.streams),
++                .n_tiles = @intCast(r.n_tiles),
++                .hist_on = m.hist_on,
++                .lazy = m.lazyFor(heads),
++                .taps_on = m.taps_on,
++            };
++            for (&m.wide_graphs) |*wg| {
++                if (wg.*) |*e| {
++                    if (std.meta.eql(e.key, key)) {
++                        e.last_used = m.wide_graph_calls;
++                        m.wide_graph_hits +%= 1;
++                        m.noteWideGraphs();
++                        try e.exec.launchOn(s);
++                        if (m.lazyFor(heads)) try m.lazyTrace(s, heads);
++                        return;
++                    }
++                }
++            }
++            const exec = try m.capture(k, s, &r);
++            const idx = if (wideGraphLruOn()) m.wideGraphVictim() else m.wide_graph_next % wide_graph_cap;
++            m.wide_graph_next +%= 1;
++            if (m.wide_graphs[idx]) |*old| {
++                m.wide_graph_evictions +%= 1;
++                old.exec.deinit();
++            }
++            m.wide_graphs[idx] = .{ .key = key, .exec = exec, .last_used = m.wide_graph_calls };
++            m.noteWideGraphs();
+             try m.wide_graphs[idx].?.exec.launchOn(s);
+@@ -555,2 +567,26 @@
++    /// LRU preserves the exact capture key and never introduces dummy rows.
++    fn wideGraphLruOn() bool {
++        const S = struct { var value: ?bool = null; };
++        if (S.value == null) S.value = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_GRAPH_LRU");
++        return S.value.?;
++    }
++
++    fn wideGraphVictim(m: *const Model) usize {
++        var oldest: usize = 0;
++        for (m.wide_graphs, 0..) |entry, i| {
++            const graph = entry orelse return i;
++            if (graph.last_used < m.wide_graphs[oldest].?.last_used) oldest = i;
++        }
++        return oldest;
++    }
++
++    fn noteWideGraphs(m: *const Model) void {
++        if (m.wide_graph_calls % 256 != 0) return;
++        if (@import("mini_perf.zig").enabled("TF_INKLING2_PERF_TRACE"))
++            std.log.info("inkperf graph calls={d} hits={d} misses={d} evictions={d}", .{
++                m.wide_graph_calls, m.wide_graph_hits, m.wide_graph_calls - m.wide_graph_hits, m.wide_graph_evictions,
++            });
++    }
++
+     /// TF_INKLING2_WIDE_GRAPHS=0: disable CUDA graphs on drafted/multi-row verify rounds.
+     fn wideGraphsOn() bool {
