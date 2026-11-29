@@ -165,7 +165,32 @@ Prefill doesn't depend on the drafter.
 - Docker with the NVIDIA Container Toolkit, and your user in the `docker` group.
 - ~40 GB free under Docker's root for the image, plus ~20 GB for the checkpoint and ~1 GB for the DFlash2 draft model.
 
-## Unbound-next branch (experimental)
+## Unbound-next branch (qualified baseline)
+
+### Qualified release baseline — 2026-11-28
+
+Live DGX Spark qualification on source commit `4312b5d4ba251c4063fcd53ca4d846ef9dba2148`:
+- TensorFold `dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568`, 41 patches; image recipe hash `cfc4ee2d75c5`, qualification-tool hash `57c32f9ace0e2ddc`.
+- Unbound revision `14d5c3e1ced6140d2f150feb74e4c60f65be7bf5`, pinned DFlash2 `4f9088ea66c21f2b99ed657d1941c306b03e84d2`.
+- Qualification schema 2: 16/16 checks; 60/60 text completions in the cold matrix, 16/16 in mixed stress; zero truncations, missing reasoning usage, or cap violations in those 76 requests. 36/36 small reasoning tasks and 12/12 isolated code checks passed.
+- Baseline: hybrid drafter, BF16 shared KV, 256K logical context, eight slots, 20 GiB prompt-cache budget, 12 GiB memory reserve, 1024-token default reasoning cap, 16384 output ceiling, 0.20 effort, temperature 0.6, top-p 1, top-k 0, FP8 attention/TC prefill enabled, shared draft costs off.
+- Cold matrix used 8192 output tokens, 1024 reasoning cap, two repetitions. Numbers below include prefill and scheduling for aggregate wall TPS; lane TPS is server-reported median decode rate, not aggregate divided by slots.
+
+| Prompt padding | Slots | Aggregate wall TPS | Median lane decode TPS | Draft acceptance |
+|---:|---:|---:|---:|---:|
+| 0 | 1 | 96.21 | 96.59 | 59.94% |
+| 0 | 2 | 118.30 | 63.16 | 51.87% |
+| 0 | 4 | 169.15 | 46.53 | 54.10% |
+| 0 | 8 | 241.33 | 35.12 | 55.57% |
+| 12000 | 1 | 67.50 | 70.66 | 57.02% |
+| 12000 | 2 | 94.00 | 51.39 | 47.70% |
+| 12000 | 4 | 124.10 | 35.52 | 45.68% |
+| 12000 | 8 | 160.93 | 24.38 | 44.90% |
+
+These are operator-reported results, not bundled raw reports or CI certification. Preserve the local `validation/full-v2.json` and its checksum. The tests do not prove correctness on arbitrary workloads; eight simultaneous fully populated 256K windows are not guaranteed. Vision data URLs passed; disable remote URL fetching and set API authentication when exposing to other hosts. Remote image fetching was enabled on the tested deployment, but is not necessary for the qualified data-URL tests.
+
+Use the hybrid example as a starting point for a reproducible deployment (do not overwrite an existing .env). Pin the tested model revision and set `MODEL_FETCH=0` for offline use of the verified cached snapshot; use `MODEL_FETCH=1` for fetching the pinned revision. Following `main` is an explicit opt-in to unqualified checkpoint updates. Keep the qualified image under a separate tag before experimenting. This branch intentionally retains the validated engine and scheduling defaults. Performance development belongs in `unbound-perf`; do not promote it until the exactness and full qualification suite pass on the intended profile.
+
 
 This fork follows [nokeepai/Inkling-2-Mini-Unbound](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)'s current `main` revision rather than hard-coding a release. It expects the native single-shard ModelOpt NVFP4 checkpoint, not GGUF or an adapter. TensorFold and DFlash2 remain independently pinned. This branch adds upstream [PR #2](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/2), head `b884a25437a652f087acc29428ed1550f0fd394c`, to patches 0001–0030, plus this fork's experimental 0041 reasoning-budget patch. The upstream PR is experimental; its reported GPU tests used the official checkpoint, not Unbound.
 
@@ -221,7 +246,7 @@ KV_DTYPE=bf16 SHARED_KV=1 DRAFTER=hybrid PROMPT_CACHE_GIB=20 ./start.sh restart
 
 This branch uses its own default image tag `tensorfold-inkling2-next:${TF_TAG}` to avoid replacing the stable branch's image. The checkpoint cache is shared, and the original container name remains unchanged, so use one branch at a time per Spark unless explicitly configuring separate names, ports and state directories. Switching back to `unbound` may rebuild/check the stable image and will require the non-hybrid FP8 configuration.
 
-For initial A/B tests, use the unchanged DFlash2/FP8 profile on both branches, then test hybrid and shared KV separately. Compare task success, wall-clock time, speculative acceptance, TTFT, tool calls and memory pressure. The PR reports default decode parity with 0001–0030, not a universal speedup. The added engine patches were authored and tested upstream; this fork integration has not been built or validated on a Spark yet.
+For initial A/B tests, use the unchanged DFlash2/FP8 profile on both branches, then test hybrid and shared KV separately. Compare task success, wall-clock time, speculative acceptance, TTFT, tool calls and memory pressure. The PR reports default decode parity with 0001–0030, not a universal speedup. The added engine patches have now been built and validated on a Spark using the pinned Unbound revision below. This is a qualification of that particular configuration, not all checkpoints or profiles.
 
 ```bash
 curl -s http://127.0.0.1:8888/metrics | grep -E 'spec_decode_num_(offered|accepted)_tokens_per_pos_total'
@@ -232,7 +257,7 @@ API_URL=http://127.0.0.1:8888 python3 tools/prompt_reuse.py 12000 3 --other
 
 ### Agent profile, patch 0041 and validation
 
-This fork adds an experimental Inkling-specific reasoning cap: count tokens within the model's `<|content_thinking|>` block(s) and force `<|end_message|>` at the cap. The existing lanes' verified-token cut and rollback machinery is reused. Unlike the generic `</think>` path, the answer/tool framing remains model-generated. The capability report disables generic loop guards and separate answer quotas for Inkling; they are not claimed supported. The original 40 engine patches are unchanged. **Patch 0041 has passed live short, padded, streamed, non-drafted and concurrent cap tests on the fork's tested Unbound revision; validate each new checkpoint/configuration before relying on it.** By default `THINKING_BUDGET=0` leaves the server cap disabled in the examples; set `1024` for the tested agent profile. Explicit requests can set positive caps or zero to disable a server default. Numeric CLI efforts follow the numeric API range 0..0.99. The hybrid sample uses `REASONING_EFFORT=0.20`.
+This fork adds an experimental Inkling-specific reasoning cap: count tokens within the model's `<|content_thinking|>` block(s) and force `<|end_message|>` at the cap. The existing lanes' verified-token cut and rollback machinery is reused. Unlike the generic `</think>` path, the answer/tool framing remains model-generated. The capability report disables generic loop guards and separate answer quotas for Inkling; they are not claimed supported. The original 40 engine patches are unchanged. **Patch 0041 has passed live short, padded, streamed, non-drafted and concurrent cap tests on the fork's tested Unbound revision; validate each new checkpoint/configuration before relying on it.** The hybrid example now sets `THINKING_BUDGET=1024`; the general example retains the uncapped default. Zero explicitly disables the cap. Explicit requests can set positive caps or zero to disable a server default. Numeric CLI efforts follow the numeric API range 0..0.99. The hybrid sample uses `REASONING_EFFORT=0.20`.
 
 ```bash
 # Update an existing checkout; preserve local .env and any local benchmark scripts before pulling.
