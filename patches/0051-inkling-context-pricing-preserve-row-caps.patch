@@ -49,7 +49,7 @@ diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
          }
 -        break :blk e.cfg.context_prices.select(plans.len, low, high, anySampled(plans));
 +        var fixed_rows: u64 = 0;
-+        for (fixed) |f| fixed_rows += f;
++        for (fixed) |fixed_count| fixed_rows += fixed_count;
 +        break :blk e.cfg.context_prices.selectForRange(plans.len, low, high, sampled, fixed_rows, limit);
      };
      const static_price = explicit or live or contextual != null;
