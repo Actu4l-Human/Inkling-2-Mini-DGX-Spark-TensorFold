@@ -1,0 +1,175 @@
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -4,7 +4,8 @@
+ #include <cuda_fp8.h>
+ 
+ #include "common/qmm_frag.cuh"
+-#include "common/cp_async.cuh"
++#include "common/cp_async.cuh"
++#include "common/fp_pairs.cuh"
+ 
+ namespace ink2 {
+ 
+@@ -40,15 +41,26 @@
+ }
+ 
+ // Eight codes times their row's scale, each rounded to bf16 as the bf16 cache would hold it.
+-__device__ __forceinline__ uint4 deq8(uint2 c, float sc) {
+-    uint32_t w[4];
+-    const uint32_t in[2] = {c.x, c.y};
+-    for (int i = 0; i < 4; ++i) {
+-        const uint32_t word = in[i >> 1] >> ((i & 1) * 16);
+-        w[i] = pack(tobf(fp8f(word & 0xff) * sc), tobf(fp8f((word >> 8) & 0xff) * sc));
+-    }
+-    return make_uint4(w[0], w[1], w[2], w[3]);
+-}
++template <bool PAIR = false>
++__device__ __forceinline__ uint4 deq8(uint2 c, float sc) {
++    uint32_t w[4];
++    const uint32_t in[2] = {c.x, c.y};
++    for (int i = 0; i < 4; ++i) {
++        const uint32_t word = in[i >> 1] >> ((i & 1) * 16);
++#if TF_FP_NATIVE
++        if constexpr (PAIR) {
++            const uint32_t pair = tf_common::e4m3x2(word);
++            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pair));
++            const __nv_bfloat162 value = __floats2bfloat162_rn(f.x * sc, f.y * sc);
++            w[i] = *reinterpret_cast<const uint32_t*>(&value);
++        } else
++#endif
++        {
++            w[i] = pack(tobf(fp8f(word & 0xff) * sc), tobf(fp8f((word >> 8) & 0xff) * sc));
++        }
++    }
++    return make_uint4(w[0], w[1], w[2], w[3]);
++}
+ 
+ __device__ __forceinline__ float warpMax(float v) {
+     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+@@ -348,7 +360,7 @@
+ }
+ 
+ // 64 (row, head) pairs of a key head over a block's keys (FOLD: a global chunk, split: a sub-chunk, else a chunk).
+-template <bool FOLD, bool KV8, bool DB = false>
++template <bool FOLD, bool KV8, bool DB = false, bool PAIR = false>
+ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
+                                          const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
+                                          const Seg* __restrict__ segs, const int2* __restrict__ tiles,
+@@ -533,9 +545,9 @@
+                     for (int e = threadIdx.x; e < kKeys * (kDim / 8); e += 128) {
+                         const int key = e >> 4, col = (e & 15) * 8;
+                         *reinterpret_cast<uint4*>(ks + key * kPad + col) =
+-                            deq8(*reinterpret_cast<const uint2*>(st + key * kDim + col), scl[key]);
++                            deq8<PAIR>(*reinterpret_cast<const uint2*>(st + key * kDim + col), scl[key]);
+                         *reinterpret_cast<uint4*>(vs + key * kPad + col) =
+-                            deq8(*reinterpret_cast<const uint2*>(st + kCodes + key * kDim + col), scl[kKeys + key]);
++                            deq8<PAIR>(*reinterpret_cast<const uint2*>(st + kCodes + key * kDim + col), scl[kKeys + key]);
+                     }
+                     __syncthreads();
+                     if (busy) compute(kt0 + it * kKeys, ks, vs);
+@@ -555,8 +567,8 @@
+                     if (kp >= k_lo && kp <= k_hi) {
+                         const size_t at = head_base + (slot0 + key) * kDim + col;
+                         if constexpr (KV8) {
+-                            kv = deq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(kc) + at), ksc[at / kDim]);
++                            kv = deq8<PAIR>(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(kc) + at), ksc[at / kDim]);
+-                            vv = deq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(vc) + at), vsc[at / kDim]);
++                            vv = deq8<PAIR>(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(vc) + at), vsc[at / kDim]);
+                         } else {
+                             kv = *reinterpret_cast<const uint4*>(kc + at);
+                             vv = *reinterpret_cast<const uint4*>(vc + at);
+@@ -616,19 +628,33 @@
+                            chunks, scale, split, ks, vs, nullptr, nullptr);
+ }
+ 
+-// tf_ink2_attn over fp8 caches.
+-extern "C" __global__ void __launch_bounds__(128)
+-    tf_ink2_attn8(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+-                  const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
+-                  float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+-                  int window, int chunk, int c0, int chunks, float scale, int split, const float* __restrict__ ksc,
+-                  const float* __restrict__ vsc) {
+-    using namespace ink2;
+-    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+-    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+-    attnTile<false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
+-                          chunks, scale, split, ks, vs, ksc, vsc);
+-}
++// tf_ink2_attn over fp8 caches.
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_attn8(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
++                  const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
++                  float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
++                  int window, int chunk, int c0, int chunks, float scale, int split, const float* __restrict__ ksc,
++                  const float* __restrict__ vsc) {
++    using namespace ink2;
++    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
++    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
++    attnTile<false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
++                          chunks, scale, split, ks, vs, ksc, vsc);
++}
++
++// Paired native unpack for FP8 decode (identical fp32 scaling and BF16 rounding).
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_attn8_pair(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
++                  const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
++                  float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
++                  int window, int chunk, int c0, int chunks, float scale, int split, const float* __restrict__ ksc,
++                  const float* __restrict__ vsc) {
++    using namespace ink2;
++    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
++    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
++    attnTile<false, true, false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
++                          chunks, scale, split, ks, vs, ksc, vsc);
++}
+ 
+ // Global layers a chunk a block, its sub-chunks folded in order (prompt calls: no partial a sub-chunk).
+ extern "C" __global__ void __launch_bounds__(128)
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -119,7 +119,8 @@
+     // sliding prompt rows: attention, sink and gate in one launch (TF_INKLING2_SLIDE_PROMPT)
+     attn_slide: cuda.Function,
+     attn_slide8: cuda.Function,
+-    attn_db: cuda.Function, // tf_ink2_attn with the next K/V tile prefetched (bf16 caches, TF_INKLING2_ATTN_DB)
++    attn_db: cuda.Function, // tf_ink2_attn with the next K/V tile prefetched (bf16 caches, TF_INKLING2_ATTN_DB)
++    attn8_pair: cuda.Function, // opt-in paired native FP8 decode unpack
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -138,7 +138,8 @@
+         const attn_db = try mod.function("tf_ink2_attn_db");
+         try attn_db.allowDynamicShared(db_shared);
+         return .{
+-            .attn_db = attn_db,
++            .attn_db = attn_db,
++            .attn8_pair = try mod.function("tf_ink2_attn8_pair"),
+             .attn_slide = attn_slide,
+             .attn_slide8 = attn_slide8,
+             .mod = mod,
+@@ -371,7 +371,11 @@
+ }
+ 
+ fn attnGo(k: *const Kernels, s: cuda.Stream, kv: Cache, grid: cuda.Dim3, a: *cuda.Args) !void {
+-    if (kv.fp8()) return go(k.attn8, s, grid, 128, a); // fp8: prefetching codes then dequantizing measured slower
++    if (kv.fp8()) {
++        const S = struct { var pair: ?bool = null; };
++        if (S.pair == null) S.pair = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_FP8_ATTN_PAIR");
++        return go(if (S.pair.?) k.attn8_pair else k.attn8, s, grid, 128, a);
++    }
+     if (dbOn()) return goShared(k.attn_db, s, grid, 128, db_shared, a);
+     return go(k.attn, s, grid, 128, a);
+ }
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -161,6 +161,6 @@
+     .{ .name = "idol", .flags = glue }, // ours: Idol's denoiser glue and its fp16 head-64 attention
+     .{ .name = "idol_decoder", .flags = glue }, // ours: Idol's decoders' stem, to_kv, head norms and attention
+-    .{ .name = "inkling2_attn", .src = "inkling2/attention", .flags = &.{"-O3"} }, // ours: Inkling 2's relative-bias attention
++    .{ .name = "inkling2_attn", .src = "inkling2/attention", .flags = &.{"-O3"}, .native_fp = true }, // ours: Inkling 2's relative-bias attention
+     .{ .name = "inkling2_pattn", .src = "inkling2/prompt_attention", .flags = &.{"-O3"}, .native_fp = true }, // ours: Inkling 2's global-layer prompt attention
+     .{ .name = "inkling2_ops", .src = "inkling2/ops", .flags = glue }, // ours: Inkling 2's residual mix, convs, router, SwiGLU
+     .{ .name = "inkling2_rows", .src = "inkling2/rows", .flags = glue }, // ours: Inkling 2's router row dots on prompt rows
