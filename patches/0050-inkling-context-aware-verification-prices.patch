@@ -1,0 +1,260 @@
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -112,7 +112,8 @@
+     timed: bool = true, // false: rounds priced from the cost tables alone, no wall clock (a request drafts the same whatever the load or the requests before it)
+     depth_prior: []f64,
+     family_costs: Table,
+-    shared_costs: Table,
++    shared_costs: Table,
++    context_prices: @import("context_prices.zig").Prices = .{},
+     lane_costs: Table, // window ms by rows to 64 (lanes/plan_lanes.zig)
+     mtp_step_ms: f64,
+     draft_step_ms: f64 = 0, // Model.draft_step_ms
+@@ -164,8 +165,17 @@
+         }
+         const depth_prior = try gpa.dupe(f64, prior);
+         errdefer gpa.free(depth_prior);
+-        return .{
+-            .allocate_shared_drafts = m.allocate_shared_drafts,
++        var shared_costs = try alloc.extendCosts(gpa, timed.items, batch_rows);
++        errdefer shared_costs.deinit(gpa);
++        var context_prices: @import("context_prices.zig").Prices = .{};
++        errdefer context_prices.deinit(gpa);
++        if (m.perf_verify_override) {
++            if (std.c.getenv("TF_INKLING2_PERF_CONTEXT_MS")) |raw| {
++                context_prices = try @import("context_prices.zig").Prices.init(gpa, &shared_costs, std.mem.span(raw), batch_rows);
++            }
++        }
++        return .{
++            .allocate_shared_drafts = m.allocate_shared_drafts,
+             .limit_shared_drafts = m.limit_shared_drafts,
+             .root_copies = m.root_copies and m.copy_drafts,
+             .context_copies = m.context_copies and m.copy_drafts,
+@@ -199,7 +209,8 @@
+             .replay_runs = m.replay_runs,
+             .depth_prior = depth_prior,
+             .family_costs = family_costs,
+-            .shared_costs = try alloc.extendCosts(gpa, timed.items, batch_rows),
++            .shared_costs = shared_costs,
++            .context_prices = context_prices,
+             .lane_costs = try alloc.extendCosts(gpa, m.lane_costs, 64),
+             .mtp_step_ms = m.mtp_step_ms,
+             .k = .{
+@@ -240,7 +251,8 @@
+     pub fn deinit(c: *Config, gpa: Allocator) void {
+         gpa.free(c.depth_prior);
+         c.family_costs.deinit(gpa);
+-        c.shared_costs.deinit(gpa);
++        c.shared_costs.deinit(gpa);
++        c.context_prices.deinit(gpa);
+         c.lane_costs.deinit(gpa);
+     }
+ };
+diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_drafts.zig
+--- a/zig/src/core/lanes/shared_drafts.zig
++++ b/zig/src/core/lanes/shared_drafts.zig
+@@ -79,9 +79,21 @@
+         for (plans, profiles) |p, *profile| profile.* = .{ .group = p.stream.perf_drafter, .costs = p.stream.perf_hold_costs };
+         // The measured plain residual excludes a drafter hold; the optimizer
+         // adds each selected child's modeled hold independently.
+-        const overhead = if (paired) |p| p.plain else 0;
+-        break :blk try prof.allocate(a, fixed, probs, neural, profiles, &e.cfg.shared_costs,
+-            overhead, e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)));
++        var low: u64 = std.math.maxInt(u64);
++        var high: u64 = 0;
++        for (plans, fixed) |p, f| {
++            if (f == 0) continue;
++            const position = p.stream.cache_len +| 1;
++            low = @min(low, position);
++            high = @max(high, position);
++        }
++        const contextual = e.cfg.context_prices.select(live, low, high, sampled);
++        // The context trace directly measures the target verify call. Do not
++        // add residuals learned relative to the unrelated static table.
++        const overhead = if (contextual != null) 0 else if (paired) |p| p.plain else 0;
++        const limit = if (contextual != null) @max(live, e.cfg.batch_rows) else e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows));
++        break :blk try prof.allocate(a, fixed, probs, neural, profiles, contextual orelse &e.cfg.shared_costs,
++            overhead, limit);
+     };
+     const counts = if (adaptive) |chosen| chosen else if (paired) |p|
+         try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(live, sampled) })
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -308,14 +308,26 @@
+         _ = try e.rule.rates(who(s));
+         try lone_costs.seed(e.gpa, lone_costs.slot(&e.lone_kept, s).*, s);
+     }
+-    const own = if (live) try lone_costs.prices(e, plans[0]) else untimed;
+-    const costs = if (explicit) &untimed else if (live) &own else &e.cfg.shared_costs;
+-    const overhead = if (explicit or live) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
+-    const paired = if (explicit or live) null else e.rule.verifyPrice(plans.len, anySampled(plans));
++    const own = if (live) try lone_costs.prices(e, plans[0]) else untimed;
++    const contextual = blk: {
++        if (explicit or live or e.cfg.granted_depth or e.cfg.context_prices.curves.len == 0) break :blk null;
++        var low: u64 = std.math.maxInt(u64);
++        var high: u64 = 0;
++        for (plans) |p| {
++            const end = p.position +| 1 +| @as(u64, @intCast(p.count()));
++            low = @min(low, end);
++            high = @max(high, end);
++        }
++        break :blk e.cfg.context_prices.select(plans.len, low, high, anySampled(plans));
++    };
++    const static_price = explicit or live or contextual != null;
++    const costs = if (explicit) &untimed else if (live) &own else contextual orelse &e.cfg.shared_costs;
++    const overhead = if (static_price) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
++    const paired = if (static_price) null else e.rule.verifyPrice(plans.len, anySampled(plans));
+     const counts = if (paired) |p|
+         try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)) })
+     else
+-        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)) });
++        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (static_price) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (static_price) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (static_price) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)) });
+     const trial = if (live) lone_costs.probe(e, plans[0]) else null;
+     if (trial) |count| {
+         counts[0] = count;
+diff --git a/zig/src/core/lanes/context_prices.zig b/zig/src/core/lanes/context_prices.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/core/lanes/context_prices.zig
+@@ -0,0 +1,139 @@
++//! Optional context-specific verification curves, fitted offline from real
++//! phase-separated timings. Never silently apply one bucket to a mixed batch.
++const std = @import("std");
++const Table = @import("table.zig").Table;
++const Allocator = std.mem.Allocator;
++
++const max_width: usize = 64;
++const upper_bounds = [_]u64{ 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152 };
++
++pub fn bucket(position: u64) ?u64 {
++    for (upper_bounds) |upper| if (position <= upper) return upper;
++    return null;
++}
++
++const Key = struct { streams: u32, upper: u64, sampled: bool };
++
++const Anchors = struct {
++    key: Key,
++    ratios: [max_width + 1]?f64 = @splat(null),
++};
++
++const Curve = struct { key: Key, table: Table };
++
++pub const Prices = struct {
++    curves: []Curve = &.{},
++
++    /// Format: streams:upper-position:sampled(0/1):rows:milliseconds,
++    /// comma-separated. Require at least three distinct measured widths per
++    /// group. Interpolate ratios to the original table, not isolated costs.
++    pub fn init(a: Allocator, base: *const Table, raw: []const u8, rows: u32) !Prices {
++        if (raw.len == 0 or raw.len > 65536 or rows == 0 or rows > max_width or base.empty())
++            return error.BadContextPrices;
++        var groups: std.ArrayList(Anchors) = .empty;
++        defer groups.deinit(a);
++        var entries = std.mem.splitScalar(u8, raw, ',');
++        while (entries.next()) |entry| {
++            var fields = std.mem.splitScalar(u8, entry, ':');
++            const streams = std.fmt.parseInt(u32, fields.next() orelse return error.BadContextPrices, 10) catch return error.BadContextPrices;
++            const upper = std.fmt.parseInt(u64, fields.next() orelse return error.BadContextPrices, 10) catch return error.BadContextPrices;
++            const mode = std.fmt.parseInt(u8, fields.next() orelse return error.BadContextPrices, 10) catch return error.BadContextPrices;
++            const width = std.fmt.parseInt(usize, fields.next() orelse return error.BadContextPrices, 10) catch return error.BadContextPrices;
++            const ms = std.fmt.parseFloat(f64, fields.next() orelse return error.BadContextPrices) catch return error.BadContextPrices;
++            if (fields.next() != null or streams < 2 or streams > 16 or width < streams or width > rows or mode > 1 or
++                bucket(upper) != @as(?u64, upper) or !std.math.isFinite(ms) or ms <= 0) return error.BadContextPrices;
++            const old = base.get(@intCast(width)) orelse return error.BadContextPrices;
++            if (!std.math.isFinite(old) or old <= 0) return error.BadContextPrices;
++            const ratio = ms / old;
++            if (ratio < 0.25 or ratio > 4) return error.BadContextPrices;
++            const key: Key = .{ .streams = streams, .upper = upper, .sampled = mode == 1 };
++            var found: ?usize = null;
++            for (groups.items, 0..) |g, i| {
++                if (std.meta.eql(g.key, key)) { found = i; break; }
++            }
++            if (found == null) {
++                if (groups.items.len >= 64) return error.BadContextPrices;
++                try groups.append(a, .{ .key = key });
++                found = groups.items.len - 1;
++            }
++            const g = &groups.items[found.?];
++            if (g.ratios[width] != null) return error.BadContextPrices;
++            g.ratios[width] = ratio;
++        }
++        const curves = try a.alloc(Curve, groups.items.len);
++        var made: usize = 0;
++        errdefer {
++            for (curves[0..made]) |*c| c.table.deinit(a);
++            a.free(curves);
++        }
++        for (groups.items) |g| {
++            var count: usize = 0;
++            for (g.ratios) |value| if (value != null) { count += 1; };
++            if (count < 3) return error.BadContextPrices;
++            var table: Table = .{};
++            errdefer table.deinit(a);
++            var previous: f64 = 0;
++            for (1..@as(usize, rows) + 1) |width| {
++                const old = base.get(@intCast(width)) orelse return error.BadContextPrices;
++                // A nondecreasing forward estimate avoids rewarding a wider
++                // batch solely because a few noisy trace medians were lower.
++                const price = @max(previous, old * interpolate(&g.ratios, width));
++                if (!std.math.isFinite(price) or price <= 0) return error.BadContextPrices;
++                try table.put(a, @intCast(width), price);
++                previous = price;
++            }
++            curves[made] = .{ .key = g.key, .table = table };
++            made += 1;
++        }
++        return .{ .curves = curves };
++    }
++
++    pub fn deinit(p: *Prices, a: Allocator) void {
++        for (p.curves) |*c| c.table.deinit(a);
++        a.free(p.curves);
++        p.* = .{};
++    }
++
++    pub fn select(p: *const Prices, streams: usize, low: u64, high: u64, sampled: bool) ?*const Table {
++        if (low > high or streams < 2) return null;
++        const upper = bucket(high) orelse return null;
++        if (bucket(low) != @as(?u64, upper)) return null;
++        for (p.curves) |*curve| {
++            const k = curve.key;
++            if (k.streams == streams and k.upper == upper and k.sampled == sampled) return &curve.table;
++        }
++        return null;
++    }
++};
++
++fn interpolate(ratios: *const [max_width + 1]?f64, width: usize) f64 {
++    var lo: ?usize = null;
++    var hi: ?usize = null;
++    for (ratios, 0..) |r, i| {
++        if (r == null) continue;
++        if (i <= width) lo = i;
++        if (i >= width and hi == null) hi = i;
++    }
++    const a = lo orelse hi.?;
++    const b = hi orelse a;
++    const x = ratios[a].?;
++    const y = ratios[b].?;
++    if (a == b) return x;
++    return x + (y - x) * @as(f64, @floatFromInt(width - a)) / @as(f64, @floatFromInt(b - a));
++}
++
++test "context prices interpolate positive ratios and isolate count, mode and context" {
++    const a = std.testing.allocator;
++    var base: Table = .{};
++    defer base.deinit(a);
++    for (1..65) |i| try base.put(a, @intCast(i), @floatFromInt(i * 2));
++    var p = try Prices.init(a, &base, "8:16384:1:16:48,8:16384:1:32:96,8:16384:1:64:192", 64);
++    defer p.deinit(a);
++    const table = p.select(8, 12000, 16000, true).?;
++    try std.testing.expectApproxEqAbs(@as(f64, 72), table.get(24).?, 0.0001);
++    try std.testing.expect(p.select(8, 100, 12000, true) == null);
++    try std.testing.expect(p.select(4, 12000, 13000, true) == null);
++    try std.testing.expect(p.select(8, 12000, 13000, false) == null);
++    try std.testing.expectError(error.BadContextPrices, Prices.init(a, &base, "8:16384:1:16:48", 64));
++    try std.testing.expectError(error.BadContextPrices, Prices.init(a, &base, "8:16384:1:16:nan", 64));
++}
