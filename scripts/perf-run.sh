@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Explicit, isolated performance experiments. Plan mode does not start/stop anything.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+profile="${1:-baseline}"
+execute="${2:---plan}"
+[[ $# -le 2 && ( "$execute" == --plan || "$execute" == --execute ) ]] || { echo "Usage: $0 PROFILE [--plan|--execute]" >&2; exit 2; }
+export PERF_PROFILE="$profile"
+export IMAGE=tensorfold-inkling2-perf:c4-dc2ca8a CONTAINER_NAME=inkling2-mini-perf
+export STATE_DIR="${PERF_STATE_DIR:-$HOME/.local/state/inkling2-mini-perf}"
+export HOST=127.0.0.1 PORT="${PERF_PORT:-8889}"
+export MODEL_VARIANT=unbound HF_REVISION=14d5c3e1ced6140d2f150feb74e4c60f65be7bf5 MODEL_FETCH=0 DRAFTER_FETCH=0
+export VALIDATE_ON_START=0 CONTEXT=262144 PARALLEL=8 MAX_TOKENS=16384
+export DRAFTS=1 DRAFTER=hybrid KV_DTYPE=bf16 SHARED_KV=1 PROMPT_CACHE_GIB=20
+export VISION=1 VISION_URLS=0 THINKING=1 REASONING_EFFORT=0.20 THINKING_BUDGET=1024
+export TENSORFOLD_MEMORY_RESERVE_GIB=12 MEM_FLOOR_GIB=12 MEM_CHECK=1
+export TF_INKLING2_ATTN_FP8=1 TF_INKLING2_PREFILL_TC=1 TF_INKLING2_ATTN_FP8_TC=1
+export TF_INKLING2_WIDE_GRAPHS=1 TF_INKLING2_GRAPHS=1 TF_INKLING2_DECODE_KV_CONV_PREP=1
+export TF_INKLING2_LONE_COSTS=1 TF_INKLING2_SHARED_COSTS=0 TF_INKLING2_DFLASH2_CHANCES_SHARED=0
+export TF_INKLING2_DFLASH2_MAX_PROMPT=2048 TF_INKLING2_DFLASH2_FOLLOW_MAX=4096
+export TF_INKLING2_PERF_ADAPTIVE=0 TF_INKLING2_PERF_LEARN_ROWS=0 TF_INKLING2_PERF_GRAPH_LRU=0 TF_INKLING2_PERF_TRACE=0
+export TF_INKLING2_PERF_SHARED_DEPTH=0 TF_INKLING2_VERIFY_TRACE=0 TF_SHARED_PRICE_LOG=0 TF_KPROF=0
+export TF_INKLING2_PDL=0 NATIVE_FP_DECODE=1
+case "$profile" in
+  baseline) ;;
+  shared-costs) export TF_INKLING2_SHARED_COSTS=1 ;;
+  learn) export TF_INKLING2_SHARED_COSTS=1 TF_INKLING2_PERF_LEARN_ROWS=1 ;;
+  adaptive) export TF_INKLING2_SHARED_COSTS=1 TF_INKLING2_PERF_ADAPTIVE=1 ;;
+  adaptive-learn) export TF_INKLING2_SHARED_COSTS=1 TF_INKLING2_PERF_ADAPTIVE=1 TF_INKLING2_PERF_LEARN_ROWS=1 ;;
+  adaptive-lru) export TF_INKLING2_SHARED_COSTS=1 TF_INKLING2_PERF_ADAPTIVE=1 TF_INKLING2_PERF_LEARN_ROWS=1 TF_INKLING2_PERF_GRAPH_LRU=1 ;;
+  lru) export TF_INKLING2_PERF_GRAPH_LRU=1 ;;
+  depth-3) export TF_INKLING2_PERF_SHARED_DEPTH=3 ;;
+  depth-5) export TF_INKLING2_PERF_SHARED_DEPTH=5 ;;
+  dflash2) export DRAFTER=dflash2 ;;
+  dspark) export DRAFTER=dspark ;;
+  route-4k) export TF_INKLING2_DFLASH2_MAX_PROMPT=4096 TF_INKLING2_DFLASH2_FOLLOW_MAX=8192 ;;
+  route-8k) export TF_INKLING2_DFLASH2_MAX_PROMPT=8192 TF_INKLING2_DFLASH2_FOLLOW_MAX=16384 ;;
+  bf16-fixed) export CONTEXT=32768 KV_DTYPE=bf16 SHARED_KV=0 ;;
+  fp8-fixed) export CONTEXT=32768 KV_DTYPE=fp8 SHARED_KV=0 ;;
+  bf16-shared-32k) export CONTEXT=32768 ;;
+  kernel-unfused) export TF_INKLING2_DECODE_KV_CONV_PREP=0 ;;
+  kernel-pdl) export TF_INKLING2_PDL=1 ;;
+  trace) export TF_INKLING2_SHARED_COSTS=1 TF_INKLING2_PERF_TRACE=1 TF_INKLING2_VERIFY_TRACE=1 TF_SHARED_PRICE_LOG=1 ;;
+  kprof) export TF_KPROF=1 TF_INKLING2_GRAPHS=0 TF_INKLING2_WIDE_GRAPHS=0 ;;
+  *) echo "Unknown profile: $profile" >&2; exit 2 ;;
+esac
+# TF_INKLING2_VERIFY_TRACE historically tests the leading byte, but the
+# kernel and draft profilers may test presence, not value. Do not pass off keys.
+[[ "$TF_INKLING2_VERIFY_TRACE" == 1 ]] || unset TF_INKLING2_VERIFY_TRACE
+[[ "$TF_KPROF" == 1 ]] || unset TF_KPROF
+[[ "$TF_SHARED_PRICE_LOG" == 1 ]] || unset TF_SHARED_PRICE_LOG
+export API_URL="http://127.0.0.1:$PORT"
+streams="${PERF_STREAMS:-1,4,8}"; pads="${PERF_PADS:-0,12000}"; reps="${PERF_REPS:-2}"; tokens="${PERF_TOKENS:-8192}"
+if [[ "$profile" == trace || "$profile" == kprof ]]; then
+  streams="${PERF_STREAMS:-4,8}"; pads="${PERF_PADS:-0,12000}"; reps="${PERF_REPS:-1}"; tokens="${PERF_TOKENS:-512}"
+fi
+# Fixed caps keep short profiling requests legal.
+budget="${PERF_BUDGET:-1024}"
+if [[ "$profile" == trace || "$profile" == kprof ]]; then budget="${PERF_BUDGET:-128}"; fi
+echo "Profile=$profile  container=$CONTAINER_NAME  image=$IMAGE  endpoint=$API_URL"
+echo "Workload streams=$streams pads=$pads reps=$reps tokens=$tokens budget=$budget"
+if [[ "$execute" == --plan ]]; then
+  echo "Plan only. Stop the qualified server manually after its benchmark finishes, then use --execute."
+  exit 0
+fi
+if [[ "$(docker inspect --type container -f '{{.State.Running}}' inkling2-mini-tf 2>/dev/null || true)" == true ]]; then
+  echo "Qualified server is running. Refusing to compete for the Spark or stop it." >&2; exit 1
+fi
+stamp="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+out="validation/perf/$profile-$stamp"
+mkdir -p "$(dirname "$out")"
+./start.sh restart
+# Capture only allowlisted tuning variables, not the container's secret environment.
+{
+  printf 'repo_commit=%s\n' "$(git rev-parse HEAD)"
+  printf 'image_id=%s\n' "$(docker inspect -f '{{.Image}}' "$CONTAINER_NAME")"
+  env | LC_ALL=C sort | grep -E '^(PERF_PROFILE|MODEL_VARIANT|HF_REVISION|CONTEXT|PARALLEL|MAX_TOKENS|DRAFTER|KV_DTYPE|SHARED_KV|PROMPT_CACHE_GIB|TF_INKLING2_[A-Z0-9_]+|TF_KPROF|TF_SHARED_PRICE_LOG|NATIVE_FP_DECODE)='
+} > "$out.profile"
+docker logs "$CONTAINER_NAME" > "$out.startup.log" 2>&1
+set +e
+python3 tools/bench_agents.py --streams "$streams" --pad "$pads" --reps "$reps" \
+  --tokens "$tokens" --thinking-budget "$budget" --effort 0.2 --seed 1234 \
+  --cache-mode replay --json-out "$out.json"
+rc=$?
+set -e
+docker logs "$CONTAINER_NAME" > "$out.log" 2>&1
+if (( rc != 0 )); then exit "$rc"; fi
+python3 tools/perf_report.py "$out.json" --json-out "$out.summary.json"
+echo "Report: $out.json; trace: $out.log"
+echo "The isolated performance server remains running; stop it with ./stop.sh from this worktree."

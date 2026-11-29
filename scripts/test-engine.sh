@@ -28,5 +28,6 @@ if (( host )); then
   command -v zig >/dev/null || { echo "Install Zig $ZIG_VERSION first." >&2; exit 2; }
   [[ "$(zig version)" == "$ZIG_VERSION" ]] || { echo "Expected Zig $ZIG_VERSION" >&2; exit 2; }
   cd "$tmp"
+  zig test zig/src/core/lanes/perf_shared.zig -lc
   zig build test-lane-api-host test-server-cpu test-inkling2-cuda-host
 fi

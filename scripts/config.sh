@@ -50,7 +50,7 @@ XGRAMMAR_REF=97787376faee5ed8466cfad57c99855e4ce2f6aa
 # with PTX ISA 9.2's native cvt instructions on sm_121a (nvcc 13.2+). NATIVE_FP_DECODE=0 builds the generic decode.
 NATIVE_FP_DECODE="${NATIVE_FP_DECODE:-1}"
 TF_TAG="c4-${TF_REF:0:7}"
-IMAGE="${IMAGE:-tensorfold-inkling2-next:${TF_TAG}}"
+IMAGE="${IMAGE:-tensorfold-inkling2-perf:${TF_TAG}}"
 image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
     cat patches/*.patch 2>/dev/null
@@ -58,11 +58,13 @@ image_hash() {
     echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE xgrammar-$XGRAMMAR_TAG-$XGRAMMAR_REF native-fp-$NATIVE_FP_DECODE"
   ) | sha256sum | cut -c1-12
 }
-CONTAINER_NAME="${CONTAINER_NAME:-inkling2-mini-tf}"
+CONTAINER_NAME="${CONTAINER_NAME:-inkling2-mini-perf}"
+# Never accidentally rebuild or stop the qualified image/container from this branch.
+[[ "$CONTAINER_NAME" != inkling2-mini-tf && "$IMAGE" != tensorfold-inkling2-next:* ]] || { echo "unbound-perf requires a separate container and image tag" >&2; exit 1; }
 
 SERVED_NAME="${SERVED_NAME:-$MODEL_LABEL}"
 HOST="${HOST:-0.0.0.0}"
-PORT="${PORT:-8888}"
+PORT="${PORT:-8889}"
 CONTEXT="${CONTEXT:-262144}"
 # 8 full windows at fp8 KV for both checkpoints. (The Derisked kit's vLLM command leaves its KV cache at "auto", bf16:
 # KV_DTYPE=bf16 PARALLEL=4 serves that; fp8 is this deployment's choice.)
@@ -93,6 +95,19 @@ if [[ "$DRAFTS" == 1 && "$DRAFTER" == hybrid ]]; then export TF_INKLING2_DSPARK_
 if [[ "$DSPARK" == 1 ]]; then
   export TF_INKLING2_LONE_COSTS="${TF_INKLING2_LONE_COSTS:-1}"
   export TF_INKLING2_SHARED_COSTS="${TF_INKLING2_SHARED_COSTS:-0}"
+fi
+# Experimental knobs are disabled unless explicitly selected.
+for _perf_key in TF_INKLING2_PERF_ADAPTIVE TF_INKLING2_PERF_LEARN_ROWS TF_INKLING2_PERF_GRAPH_LRU TF_INKLING2_PERF_TRACE; do
+  _perf_value="${!_perf_key:-0}"
+  [[ "$_perf_value" =~ ^[01]$ ]] || { echo "$_perf_key must be 0 or 1" >&2; exit 1; }
+  export "$_perf_key=$_perf_value"
+done
+unset _perf_key _perf_value
+export TF_INKLING2_PERF_SHARED_DEPTH="${TF_INKLING2_PERF_SHARED_DEPTH:-0}"
+[[ "$TF_INKLING2_PERF_SHARED_DEPTH" =~ ^[0-7]$ ]] || { echo "TF_INKLING2_PERF_SHARED_DEPTH must be 0..7" >&2; exit 1; }
+if [[ "$TF_INKLING2_PERF_ADAPTIVE" == 1 ]]; then
+  [[ "$DRAFTER" == hybrid && "$DRAFTS" == 1 && "${TF_INKLING2_SHARED_COSTS:-0}" == 1 && "${TF_INKLING2_DFLASH2_CHANCES_SHARED:-0}" == 0 ]] || {
+    echo "Adaptive pricing needs hybrid drafts, shared costs=1 and shared confidence=0" >&2; exit 1; }
 fi
 # What loading takes of MemAvailable: the engine reported "model 22.82 GiB" with no drafter (2026-11-22). The DSpark
 # drafter adds its 0.6 GiB of weights, a 0.1 GiB folded head and its scratch; DFlash2 1.67 GiB (FP8 layers, an NVFP4 target
@@ -182,7 +197,7 @@ MEM_NEED_GIB="${MEM_NEED_GIB:-}"
 MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-$TENSORFOLD_MEMORY_RESERVE_GIB}"
 
 KERNEL_CACHE="${KERNEL_CACHE:-$HOME/.cache/tensorfold-inkling2}"
-STATE_DIR="${STATE_DIR:-$HOME/.local/state/inkling2-mini-tf}"
+STATE_DIR="${STATE_DIR:-$HOME/.local/state/inkling2-mini-perf}"
 LOG_DIR="${LOG_DIR:-$HOME/.cache/tensorfold-inkling2/logs}"
 IMAGE_FREE_GB="${IMAGE_FREE_GB:-40}"
 PREPARED_MARKER="$STATE_DIR/prepared"

@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
+import hashlib
 import os
 from pathlib import Path
 import statistics
@@ -70,6 +71,11 @@ def stats(r):
         "decode_tps_reported": tf.get("tokens_per_second"),
         "drafted": r.speculative.get("drafted"),
         "accepted": r.speculative.get("accepted"),
+        "offered_by_depth": r.speculative.get("offered_by_depth"),
+        "accepted_by_depth": r.speculative.get("accepted_by_depth"),
+        "tokens_per_round": r.speculative.get("tokens_per_round"),
+        "gpu_seconds": tf.get("gpu_seconds"),
+        "rounds": tf.get("rounds"),
     }
 
 # A "completed answer" requires visible text AND a normal stop. Tool-call
@@ -174,6 +180,7 @@ def run_jobs(jobs, timeout=1800, prime_tokens=None):
         row = stats(r)
         # Do not retain prompts or reasoning text in performance reports.
         row.update({k:v for k,v in job.items() if k != "prompt"})
+        row["prompt_sha256"] = hashlib.sha256(job["prompt"].encode()).hexdigest()
         row["max_tokens"] = tokens
         row["draft_reported"] = r.tensorfold.get("drafts")
         row["token_sha"] = r.token_sha
@@ -279,6 +286,9 @@ def main():
     config={"model":model,"streams":a.streams,"pads":a.pad,"reps":a.reps,"tokens":a.tokens,
             "effort":a.effort,"thinking_budget":a.thinking_budget,"seed":a.seed,"draft":not a.no_draft,
             "cache_mode":a.cache_mode,"temperature":a.temperature,"timeout":a.timeout,"workload":a.workload}
+    import validation_identity as I
+    config["profile_label"] = os.getenv("PERF_PROFILE", "unspecified")
+    config["deployment"] = I.identity(client.API_URL, model, os.getenv("CONTAINER_NAME","inkling2-mini-perf"))
     print(json.dumps(config),flush=True)
     data=run_matrix(a.streams,a.pad,a.reps,a.tokens,a.effort,a.thinking_budget,a.seed,
                     a.temperature,CODE if a.workload=="code" else PROSE,not a.no_draft,

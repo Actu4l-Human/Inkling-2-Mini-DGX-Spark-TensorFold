@@ -51,7 +51,7 @@ env -i PATH="$PATH" HOME="$tmp/home" MODEL_VARIANT=unbound bash -eu -c '
   source "$1"
   [[ "$DRAFTER" == dflash2 && "$DFLASH2" == 1 && "$DSPARK" == 0 ]]
   [[ "$SHARED_KV" == 0 && "$KV_DTYPE" == fp8 ]]
-  [[ "$IMAGE" == tensorfold-inkling2-next:* ]]
+  [[ "$IMAGE" == tensorfold-inkling2-perf:* && "$CONTAINER_NAME" == inkling2-mini-perf && "$PORT" == 8889 ]]
   [[ "$(mem_need_gib)" == 80 ]]
 ' _ "$cfg"
 env -i PATH="$PATH" HOME="$tmp/home" MODEL_VARIANT=unbound DRAFTER=hybrid KV_DTYPE=bf16 SHARED_KV=1 PROMPT_CACHE_GIB=20 bash -eu -c '
@@ -80,7 +80,9 @@ echo 'PASS: PR #2 profiles, hybrid wiring, paging validation and memory estimati
 
 env -i PATH="$PATH" HOME="$tmp/home" bash -eu -c '
   source "$1"
-  [[ "$REASONING_EFFORT" == 0.20 && "$THINKING_BUDGET" == 0 ]]
+  [[ "$REASONING_EFFORT" == 0.20 && "$THINKING_BUDGET" == 1024 ]]
+  [[ "$HF_REVISION" == 14d5c3e1ced6140d2f150feb74e4c60f65be7bf5 ]]
   [[ "$RECLAIM_CHECKPOINT_CACHE" == 1 && "$CUDA_PREFLIGHT" == 1 && "$VALIDATE_ON_START" == quick ]]
 ' _ "$cfg"
 python3 "$root/tests/tooling-test.py"
+python3 "$root/tests/perf-test.py"
