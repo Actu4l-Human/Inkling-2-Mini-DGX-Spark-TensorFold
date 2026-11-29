@@ -1,26 +1,12 @@
 diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling2/mini_visit.zig
 --- a/zig/src/families/inkling2/mini_visit.zig
 +++ b/zig/src/families/inkling2/mini_visit.zig
-@@ -480,22 +480,41 @@
+@@ -478,22 +478,41 @@
+     try conv(m, k, s, r, v, .mlp, .{ .x = m.s.moe, .state = 0, .w = L.mlp_conv, .resid = m.s.h32, .out = hout, .x_bf16 = 1, .c = @intCast(h), .rows = 0, .mode = 2 });
+ }
+ 
+-/// The router's picks over sigmoid scores, the routed experts as stored (core experts), their weighted sum in bf16.
 -fn moe(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const wts.Layer) !void {
--    const t = m.c;
--    const h: usize = t.hidden;
--    const n = r.n;
--    const pairs = n * t.topk;
--    if (!r.prompt and t.experts <= 256 and t.topk <= 32 and ops.routeFused()) {
--        try ops.route(&k.ops, s, m.s.xm, L.router, m.s.scores, L.router_bias, m.s.pick, m.s.rw, m.s.route_done, n, t.experts, h, t.topk, t.route_scale);
--    } else {
--        try ops.rowdot(&k.ops, s, m.s.xm, L.router, m.s.scores, n, t.experts, h, false, true);
--        try ops.topk(&k.ops, s, m.s.scores, L.router_bias, m.s.pick, m.s.rw, n, t.experts, t.topk, t.route_scale);
--    }
--    const tile: usize = if (r.prompt) cuda.experts.promptTile(L.experts.format) else 16;
--    const items = cuda.grouped.maxItems(pairs, t.experts, tile);
--    try k.router.route(s, m.s.pick, pairs, t.experts, tile, m.s.plan);
--    const gx = k.experts();
--    const up_in: cuda.experts.Rows = .{ .x = m.s.xm, .stride = h, .slots = t.topk };
--    const down_in: cuda.experts.Rows = .{ .x = m.s.act, .stride = t.expert_inter };
--    if (r.prompt) {
--        if (cuda.experts_mx.prefillTcMode() != 0 and L.experts.format == .nvfp4 and h % 64 == 0 and t.expert_inter % 64 == 0) {
 +// Select a wide verification kernel by a static row threshold (part of the
 +// existing CUDA graph key). The experimental path changes activation precision.
 +fn wideTcRows(comptime name: [*:0]const u8) usize {
@@ -38,25 +24,25 @@ diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling
 +        L.experts.format == .nvfp4 and h % 64 == 0 and inter % 64 == 0;
 +}
 +
++/// The router's picks over sigmoid scores, the routed experts as stored (core experts), their weighted sum in bf16.
 +fn moe(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const wts.Layer) !void {
-+    const t = m.c;
-+    const h: usize = t.hidden;
-+    const n = r.n;
-+    const pairs = n * t.topk;
-+    if (!r.prompt and t.experts <= 256 and t.topk <= 32 and ops.routeFused()) {
-+        try ops.route(&k.ops, s, m.s.xm, L.router, m.s.scores, L.router_bias, m.s.pick, m.s.rw, m.s.route_done, n, t.experts, h, t.topk, t.route_scale);
-+    } else {
-+        try ops.rowdot(&k.ops, s, m.s.xm, L.router, m.s.scores, n, t.experts, h, false, true);
-+        try ops.topk(&k.ops, s, m.s.scores, L.router_bias, m.s.pick, m.s.rw, n, t.experts, t.topk, t.route_scale);
-+    }
+     const t = m.c;
+     const h: usize = t.hidden;
+     const n = r.n;
+     const pairs = n * t.topk;
+     try ops.rowdot(&k.ops, s, m.s.xm, L.router, m.s.scores, n, t.experts, h, false, true);
+     try ops.topk(&k.ops, s, m.s.scores, L.router_bias, m.s.pick, m.s.rw, n, t.experts, t.topk, t.route_scale);
+-    const tile: usize = if (r.prompt) cuda.experts.promptTile(L.experts.format) else 16;
 +    const wide_nv = wideNvTc(r, L, h, t.expert_inter);
 +    const expert_prompt = r.prompt or wide_nv;
 +    const tile: usize = if (expert_prompt) cuda.experts.promptTile(L.experts.format) else 16;
-+    const items = cuda.grouped.maxItems(pairs, t.experts, tile);
-+    try k.router.route(s, m.s.pick, pairs, t.experts, tile, m.s.plan);
-+    const gx = k.experts();
-+    const up_in: cuda.experts.Rows = .{ .x = m.s.xm, .stride = h, .slots = t.topk };
-+    const down_in: cuda.experts.Rows = .{ .x = m.s.act, .stride = t.expert_inter };
+     const items = cuda.grouped.maxItems(pairs, t.experts, tile);
+     try k.router.route(s, m.s.pick, pairs, t.experts, tile, m.s.plan);
+     const gx = k.experts();
+     const up_in: cuda.experts.Rows = .{ .x = m.s.xm, .stride = h, .slots = t.topk };
+     const down_in: cuda.experts.Rows = .{ .x = m.s.act, .stride = t.expert_inter };
+-    if (r.prompt) {
+-        if (cuda.experts_mx.prefillTcMode() != 0 and L.experts.format == .nvfp4 and h % 64 == 0 and t.expert_inter % 64 == 0) {
 +    if (expert_prompt) {
 +        if ((wide_nv or cuda.experts_mx.prefillTcMode() != 0) and L.experts.format == .nvfp4 and h % 64 == 0 and t.expert_inter % 64 == 0) {
              try k.nv.quantX(s, m.s.xm, h, n, h, m.s.x_tc_codes, m.s.x_tc_scales);

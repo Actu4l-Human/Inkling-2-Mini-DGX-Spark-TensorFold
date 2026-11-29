@@ -100,14 +100,29 @@ diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.z
 diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling2/mini_visit.zig
 --- a/zig/src/families/inkling2/mini_visit.zig
 +++ b/zig/src/families/inkling2/mini_visit.zig
-@@ -471,7 +471,21 @@
-         mix.norm[0] = L.mlp_norm;
-         try ops.mix(&k.ops, s, mix);
+@@ -373,7 +373,7 @@
+         for (0..spec.blocks_in) |j| mix_m.blocks[j] = m.s.blocks + j * plane * 2 + tail0 * h * 2;
+         mix_m.norm[0] = L.mlp_norm;
+         try ops.mix(&k.ops, s, mix_m);
+-        try moe(m, k, s, &tr, L);
++        _ = try moe(m, k, s, &tr, L, false);
+         try conv(m, k, s, &tr, v, .mlp, .{ .x = m.s.moe, .state = 0, .w = L.mlp_conv, .resid = m.s.h32, .out = hout + tail0 * h * 2, .x_bf16 = 1, .c = @intCast(h), .rows = 0, .mode = 2 });
+         return;
      }
+@@ -470,13 +470,27 @@
+     } else {
+         var mix: ops.MixArgs = .{ .partial = m.s.h32, .query = L.mlp_query, .out = m.s.xm, .n_blocks = @intCast(nb), .partial_bf16 = 0, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = t.eps };
+         for (0..nb) |j| mix.blocks[j] = m.s.blocks + j * plane * 2;
+-        mix.norm[0] = L.mlp_norm;
+-        try ops.mix(&k.ops, s, mix);
+-    }
 -    try moe(m, k, s, r, L);
 -    // the MLP conv: the next visit's state is bf16(h32 + bf16(conv(moe)))
 -    try conv(m, k, s, r, v, .mlp, .{ .x = m.s.moe, .state = 0, .w = L.mlp_conv, .resid = m.s.h32, .out = hout, .x_bf16 = 1, .c = @intCast(h), .rows = 0, .mode = 2 });
 -}
++        mix.norm[0] = L.mlp_norm;
++        try ops.mix(&k.ops, s, mix);
++    }
 +    const Fusion = struct { var on: ?bool = null; };
 +    if (Fusion.on == null) Fusion.on = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_MOE_CONV_FUSED");
 +    const fused = !r.prompt and Fusion.on.? and t.topk <= 32;
@@ -126,16 +141,22 @@ diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling
 +        try conv(m, k, s, r, v, .mlp, .{ .x = m.s.moe, .state = 0, .w = L.mlp_conv, .resid = m.s.h32, .out = hout, .x_bf16 = 1, .c = @intCast(h), .rows = 0, .mode = 2 });
 +    }
 +}
-@@ -500,7 +500,7 @@
-         L.experts.format == .mxfp8 and h % 32 == 0 and inter % 32 == 0;
+ 
+ // Select a wide verification kernel by a static row threshold (part of the
+ // existing CUDA graph key). The experimental path changes activation precision.
+@@ -502,7 +516,7 @@
  }
  
+ /// The router's picks over sigmoid scores, the routed experts as stored (core experts), their weighted sum in bf16.
 -fn moe(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const wts.Layer) !void {
 +fn moe(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const wts.Layer, fuse_output: bool) !bool {
      const t = m.c;
      const h: usize = t.hidden;
      const n = r.n;
-@@ -561,7 +561,8 @@
+@@ -547,10 +561,11 @@
+             try gx.prompt(s, .up, up_in, L.experts, m.s.plan, m.s.act, items, pairs, tile, -1);
+             try gx.prompt(s, .down_bf16, down_in, L.experts, m.s.plan, m.s.y, items, pairs, tile, -1);
+         }
 -        try k.glue.combine(s, m.s.y, .bf16, m.s.rw, m.s.moe, .bf16, n, t.topk, h);
 -    } else {
 -        try gx.decode(s, .up, up_in, L.experts, m.s.plan, m.s.act, items, pairs, tile, -1);
