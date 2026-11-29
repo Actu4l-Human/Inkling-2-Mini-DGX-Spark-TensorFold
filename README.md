@@ -165,6 +165,97 @@ Prefill doesn't depend on the drafter.
 - Docker with the NVIDIA Container Toolkit, and your user in the `docker` group.
 - ~40 GB free under Docker's root for the image, plus ~20 GB for the checkpoint and ~1 GB for the DFlash2 draft model.
 
+
+## Unbound-perf — experimental, not qualified
+
+The first 41 engine patches are identical to the qualified source. New patches 0042 and 0043 are prototypes pending real Zig/CUDA build and exactness tests. Do not replace the qualified image or deployment; defaults for the experimental branch use a separate image tag, container, port and state directory. The stable reference is `unbound-next` (qualified source `4312b5d`, documentation/profile freeze plus updated configuration test). No performance gain has yet been demonstrated by the new patches.
+
+### Development tracks
+
+| Priority | Work item | Status |
+|---|---|---|
+| P0 | Per-lane/depth metrics | Implemented: actual per-request decode TPS, minimum/p10/median, tokens per round, raw depth counters, prompt hashes and provenance |
+| P0 | Runtime price calibration | Prototype: opt-in existing row-cost learning, synchronized child-hold timings and measured width/hold overrides |
+| P0 | Separate drafter costs | Prototype: per-hybrid-child hold curve, added for the actual group of proposed neural drafts; fallback to native policy when metadata is absent |
+| P1 | Adaptive verification/hold depth | Prototype: optimize proposal-prefix expected tokens/ms against measured target row costs and both hold curves; preserve target verifier and mandatory rows; periodic upstream-policy exploration |
+| P1 | CUDA graph optimization | Prototype: exact-key LRU vs FIFO with hit/miss/eviction counters; no fake/padded rows |
+| P1 | FP8 shared KV paging | Development groundwork only: geometry/scale-plane study and matched fixed-FP8/fixed-BF16/shared-BF16 profiles; actual FP8 VMM page, scale ownership, rollback and ledger integration not implemented |
+| P2 | NVFP4/MXFP8 fused decode | Development groundwork only: kernel hot-spot parser, native/generic decode, existing K/V fusion and PDL A/B profiles; new fused kernels not implemented |
+
+The adaptive proposal allocator is a greedy prefix search, not a global optimum or a guarantee of fairness. It uses the existing acceptance estimates and independent child hold costs; it does not alter target sampling, acceptance or commit/rollback. It is enabled only for hybrid lanes with valid price data, positive shared prices and no explicit shared-confidence policy. Missing or unsupported metadata falls back to upstream allocation. The original verifier can trim proposed rows. All choices remain subject to exactness tests. Online learning uses TensorFold's existing row residual machinery; it is not an independently learned per-context target kernel model.
+
+### First hardware gate
+
+Use a separate worktree. Do not interrupt a running stable benchmark. The script's default `--plan` mode never starts or stops a container. Run the new profile only after manually stopping the old service.
+
+```bash
+git fetch origin
+git worktree add --track -b unbound-perf ../Inkling-2-Mini-Perf origin/unbound-perf
+cd ../Inkling-2-Mini-Perf
+bash tests/config-test.sh
+bash scripts/test-engine.sh
+# Optional when the pinned Zig compiler is installed:
+bash scripts/test-engine.sh --host-tests
+
+scripts/perf-run.sh baseline --plan
+# After the old benchmark completes, stop the qualified service from its own worktree.
+scripts/perf-run.sh baseline --execute
+```
+
+The script pins the tested checkpoint and uses offline fetch mode, port 8889 on loopback, `inkling2-mini-perf` and `tensorfold-inkling2-perf:c4-dc2ca8a`. It refuses execution if the default qualified container is running. It does not stop the qualified container or overwrite its tag. Shared weights are reused read-only. If your cached checkpoint or DFlash2 is missing, prepare it explicitly. Existing explicit .env overrides can still affect non-profile settings; use a fresh worktree and inspect the recorded profile. For authenticated endpoints export API_KEY for benchmark clients. The raw logs remain local; do not publish them if they contain request information.
+
+Run quick correctness checks against the isolated endpoint before treating any profile's timing as valid:
+
+```bash
+API_URL=http://127.0.0.1:8889 python3 tools/validate.py \
+  --container-name inkling2-mini-perf --profile quick --output validation/perf/quick-baseline.json
+```
+
+The validator and benchmark are separate; a benchmark exit code alone is not qualification. Run the full 16-check qualification on the winning profile, and keep its exact image, revision and report.
+
+### A/B sequencing
+
+Use one factor per run. The profiles `baseline`, `shared-costs`, `learn`, `adaptive`, `adaptive-learn`, `lru`, `adaptive-lru`, `depth-3`, `depth-5`, `dflash2`, `dspark`, `route-4k` and `route-8k` are available. Repeat in A-B-B-A order; the profile runner restarts only its own container each time. Default workload is 1/4/8 lanes, 0/12K padded prompts, two repetitions, 8192 total tokens and 1024 reasoning cap. Override via PERF_STREAMS, PERF_PADS, PERF_REPS, PERF_TOKENS, PERF_BUDGET. Replay prompts preserve seeds and the prompt prefix, but measure cache ratios and compare prompt hashes before attributing differences to a setting.
+
+```bash
+scripts/perf-run.sh shared-costs --execute
+scripts/perf-run.sh adaptive --execute
+scripts/perf-run.sh adaptive --execute
+scripts/perf-run.sh shared-costs --execute
+
+python3 tools/perf_report.py /path/to/baseline.json /path/to/candidate.json \
+  --json-out validation/perf/comparison.json
+```
+
+The report distinguishes aggregate wall throughput from server-reported lane decode TPS. It only marks matched cells comparable when prompt hashes, lengths, workload settings, cache ratios and metric coverage match. Older reports lacking prompt hashes remain descriptive. A candidate must also retain completion, cap compliance, exactness and correctness. For a real optimization, target median and slowest/p10 lane speed, not acceptance alone.
+
+### Calibration and P2 profiling
+
+```bash
+scripts/perf-run.sh trace --execute
+python3 tools/perf_calibrate.py validation/perf/TRACE.log \
+  --json-out validation/perf/calibration.json --env-out validation/perf/calibration.env
+# Review candidate curves; do NOT automatically source or overwrite .env.
+# Apply explicitly exported measured values only to a new adaptive experiment.
+scripts/perf-run.sh kprof --execute
+python3 tools/perf_kernels.py validation/perf/KPROF.log \
+  --json-out validation/perf/kernels.json
+```
+
+Trace mode synchronizes both child hold calls and emits their actual depth, group size, position range and wall ms. It is diagnostic only: it changes timing. Verification timing is the existing verify trace. The fitter drops initial samples per bucket, retains median/p95 and requires coverage; measured verify widths override only those table entries, while a supplied hold curve is used as that child's entire candidate table. Never apply a sparse curve blindly. Review its context/stream coverage and compare against the built-in curve. Actual synchronized timings and per-depth acceptance guide next kernel work. Kprof disables graph capture and inserts events, so its timings are only hotspot evidence, not serving benchmarks. New kernel fusions must demonstrate correctness, preserved rounding and improved lane TPS; profiles `kernel-unfused`, `kernel-pdl`, `kernel-generic` use existing kernels to isolate contributions. The generic profile may rebuild the experimental image.
+
+### FP8 paging feasibility and remaining engineering
+
+```bash
+python3 tools/perf_kv_geometry.py --positions 4096,32768,131072,278528 \
+  --json-out validation/perf/kv-geometry.json
+scripts/perf-run.sh bf16-fixed --execute
+scripts/perf-run.sh fp8-fixed --execute
+scripts/perf-run.sh bf16-shared-32k --execute
+```
+
+Existing fixed FP8 uses 128 e4m3 bytes plus a separate 4-byte scale per head/position; BF16 uses 256 bytes. With 2 MiB pages, BF16 code planes map 8192 positions/page, FP8 codes 16384, and fp32 scale planes 524288. Paging every scale plane independently can be wasteful for short contexts. The geometry tool models separate-page scales versus a dense-scale lower-bound alternative for the target's 128 global K/V planes. It excludes sliding/DSpark rings, ledger scratch, zero pages, physical COW and snapshot overhead; it is not an admission estimate. Actual FP8 shared support remains gated: `KV_DTYPE=fp8 SHARED_KV=1` is still rejected. Implement byte-stride-aware alignment and page indexing, a compact scale ownership scheme, paired code/scale snapshots and COW, zero-page safety, scale rollback and the full ledger accounting before enabling it. Validate page-boundary writes, snapshot sharing/reuse and eviction, long-context retrieval, exactness relative to fixed FP8 (not BF16), and memory admission under mixed requests. P2 kernel candidates will be selected using measured hotspot shares rather than adding speculative fusions before hardware profiling.
+
 ## Unbound-next branch (qualified baseline)
 
 ### Qualified release baseline — 2026-11-28

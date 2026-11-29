@@ -6,6 +6,8 @@ import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
 import perf_report as R
 import perf_calibrate as C
+import perf_kv_geometry as K
+import perf_kernels as G
 
 class PerfTest(unittest.TestCase):
     def test_depth_counts(self):
@@ -42,5 +44,26 @@ class PerfTest(unittest.TestCase):
         self.assertNotIn("TF_INKLING2_PERF_DSPARK_HOLD_MS",r["env_candidates"])
         self.assertEqual(r["graphs"][0]["hit_ratio"],200/256)
         self.assertFalse(C.parse(log,max_pos=10,verify_streams=8)["env_candidates"])
+
+    def test_fp8_scale_page_geometry(self):
+        short=K.geometry(4096)
+        self.assertEqual(short["positions_per_page"],{"bf16":8192,"fp8_codes":16384,"fp32_scales":524288})
+        self.assertEqual(short["fp8_separate_page_bytes_per_slot"],2*short["bf16_page_bytes_per_slot"])
+        long=K.geometry(278528)
+        self.assertLess(long["fp8_separate_page_bytes_per_slot"],long["bf16_page_bytes_per_slot"])
+
+    def test_kernel_windows(self):
+        log=("[kprof] 100 launches, 10.0 ms in kernels\n"
+             "[kprof]  7.00 ms 70.0% 70 calls 100.00 us/call moe\n"
+             "[kprof]  3.00 ms 30.0% 30 calls 100.00 us/call attention\n"
+             "[kprof] 200 launches, 20.0 ms in kernels\n"
+             "[kprof] 12.00 ms 60.0% 60 calls 200.00 us/call moe\n"
+             "[kprof]  8.00 ms 40.0% 40 calls 200.00 us/call attention\n"
+             "[kprof] 300 launches, 99.0 ms in kernels\n")
+        r=G.analyze(log,skip=1)
+        self.assertEqual(r["windows_used"],1)
+        self.assertEqual(r["kernels"][0]["kernel"],"moe")
+        self.assertEqual(r["kernels"][0]["calls"],60)
+        self.assertAlmostEqual(r["kernels"][0]["share"],.6)
 
 if __name__=="__main__":unittest.main()
