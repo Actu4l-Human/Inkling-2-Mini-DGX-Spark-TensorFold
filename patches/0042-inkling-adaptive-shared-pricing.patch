@@ -1,0 +1,366 @@
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -162,2 +162,5 @@
+-    drafts: bool,
+-    proposer: ?Proposer,
++    drafts: bool,
++    // Set by the opt-in Inkling hybrid loader; non-Inkling streams keep the upstream policy.
++    perf_drafter: u8 = 0,
++    perf_hold_costs: []const @import("hold_price.zig").HoldCost = &.{},
++    proposer: ?Proposer,
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -16,1 +16,2 @@
+-    learn_row_costs: bool = false, // shared_costs came from another machine: learn what a row costs here
++    learn_row_costs: bool = false, // shared_costs came from another machine: learn what a row costs here
++    perf_verify_override: bool = false, // opt-in Inkling measured forward prices
+@@ -152,1 +153,6 @@
+-        const depth_prior = try gpa.dupe(f64, prior);
++        if (m.perf_verify_override) {
++            if (std.c.getenv("TF_INKLING2_PERF_VERIFY_MS")) |raw| {
++                try @import("perf_shared.zig").overrideCosts(gpa, &timed, batch_rows, std.mem.span(raw));
++            }
++        }
++        const depth_prior = try gpa.dupe(f64, prior);
+diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_drafts.zig
+--- a/zig/src/core/lanes/shared_drafts.zig
++++ b/zig/src/core/lanes/shared_drafts.zig
+@@ -62,1 +62,19 @@
+-    const counts = if (paired) |p|
++    // Opt in only on hybrid lanes carrying child-specific price tables.
++    // Do not override the explicit confidence/grant policy or calibration probes.
++    const adaptive = blk: {
++        if (e.cfg.granted_depth or e.cfg.draft_confidence != null or e.cfg.shared_costs.empty()) break :blk null;
++        var on = false;
++        for (plans, neural) |p, is_neural| {
++            if (is_neural and p.stream.perf_drafter != 0) on = true;
++        }
++        if (!on) break :blk null;
++        const prof = @import("perf_shared.zig");
++        const profiles = try a.alloc(prof.Profile, plans.len);
++        for (plans, profiles) |p, *profile| profile.* = .{ .group = p.stream.perf_drafter, .costs = p.stream.perf_hold_costs };
++        // The measured plain residual excludes a drafter hold; the optimizer
++        // adds each selected child's modeled hold independently.
++        const overhead = if (paired) |p| p.plain else 0;
++        break :blk try prof.allocate(a, fixed, probs, neural, profiles, &e.cfg.shared_costs,
++            overhead, e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)));
++    };
++    const counts = if (adaptive) |chosen| chosen else if (paired) |p|
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -205,1 +205,1 @@
+-        return .{ .copy_drafts = copies, .exact_width = verify_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = @intCast(@min(x.m.slots, round_rows)), .shared_costs = sc, .window_costs = wc, .window_costs_lone = true };
++        return .{ .copy_drafts = copies, .exact_width = verify_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = @intCast(@min(x.m.slots, round_rows)), .shared_costs = sc, .learn_row_costs = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_LEARN_ROWS"), .shared_mtp_cap = @import("mini_perf.zig").sharedCap(), .perf_verify_override = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_ADAPTIVE"), .window_costs = wc, .window_costs_lone = true };
+diff --git a/zig/src/families/inkling2/mini_hybrid.zig b/zig/src/families/inkling2/mini_hybrid.zig
+--- a/zig/src/families/inkling2/mini_hybrid.zig
++++ b/zig/src/families/inkling2/mini_hybrid.zig
+@@ -59,1 +59,5 @@
+-    routes: [4]u64 = @splat(0), // opened streams by Route
++    routes: [4]u64 = @splat(0), // opened streams by Route
++    adaptive: bool = false,
++    perf_trace: bool = false,
++    df_prices: @import("mini_perf.zig").HoldTable = .{},
++    ds_prices: @import("mini_perf.zig").HoldTable = .{},
+@@ -62,3 +66,10 @@
+-        const h = try gpa.create(Hybrid);
+-        h.* = .{ .gpa = gpa, .ds = ds, .df = df, .limit = limit, .follow = followFromEnv(limit) };
+-        return h;
++        const perf = @import("mini_perf.zig");
++        const h = try gpa.create(Hybrid);
++        errdefer gpa.destroy(h);
++        h.* = .{ .gpa = gpa, .ds = ds, .df = df, .limit = limit, .follow = followFromEnv(limit),
++            .adaptive = perf.enabled("TF_INKLING2_PERF_ADAPTIVE"), .perf_trace = perf.enabled("TF_INKLING2_PERF_TRACE") };
++        if (h.adaptive) {
++            h.df_prices = try perf.HoldTable.fromEnv("TF_INKLING2_PERF_DFLASH_HOLD_MS");
++            h.ds_prices = try perf.HoldTable.fromEnv("TF_INKLING2_PERF_DSPARK_HOLD_MS");
++        }
++        return h;
+@@ -137,1 +148,8 @@
+-        h.short.putAssumeCapacity(s, use_df);
++        h.short.putAssumeCapacity(s, use_df);
++        if (h.adaptive) {
++            s.perf_drafter = if (use_df) 1 else 2;
++            s.perf_hold_costs = if (use_df)
++                h.df_prices.slice(h.df.drafter().facts().hold_costs)
++            else
++                h.ds_prices.slice(h.ds.drafter().facts().hold_costs);
++        }
+@@ -182,2 +200,19 @@
+-        if (na > 0) try h.df.drafter().hold(a[0..na]);
+-        if (nb > 0) try h.ds.drafter().hold(b[0..nb]);
++        const perf = @import("mini_perf.zig");
++        if (na > 0) {
++            if (h.perf_trace) {
++                try h.df.s.synchronize();
++                const began = perf.clockNs();
++                try h.df.drafter().hold(a[0..na]);
++                try h.df.s.synchronize();
++                perf.noteHold("dflash2", a[0..na], began);
++            } else try h.df.drafter().hold(a[0..na]);
++        }
++        if (nb > 0) {
++            if (h.perf_trace) {
++                try h.ds.s.synchronize();
++                const began = perf.clockNs();
++                try h.ds.drafter().hold(b[0..nb]);
++                try h.ds.s.synchronize();
++                perf.noteHold("dspark", b[0..nb], began);
++            } else try h.ds.drafter().hold(b[0..nb]);
++        }
+diff --git a/zig/src/core/lanes/perf_shared.zig b/zig/src/core/lanes/perf_shared.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/core/lanes/perf_shared.zig
+@@ -0,0 +1,169 @@
++//! Experimental per-drafter shared prefix pricing. Only chooses proposal depths;
++//! target verification, sampling, grammar, rollback and reasoning caps are unchanged.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++const Table = @import("table.zig").Table;
++const Cost = @import("allocate.zig").Cost;
++const hp = @import("hold_price.zig");
++
++pub const Profile = struct {
++    group: u8 = 0, // 1 DFlash2, 2 DSpark; 0 means the family has not opted in
++    costs: []const hp.HoldCost = &.{},
++};
++
++/// Replace measured widths, retaining the original table at unmeasured widths.
++/// An invalid explicit calibration is an error, never a silent zero-cost table.
++pub fn overrideCosts(gpa: Allocator, out: *std.ArrayList(Cost), max_rows: u32, text: []const u8) !void {
++    if (out.items.len == 0 or text.len == 0) return error.BadPerfVerifyCosts;
++    var it = std.mem.splitScalar(u8, text, ',');
++    var previous: u32 = 0;
++    while (it.next()) |entry| {
++        var fields = std.mem.splitScalar(u8, entry, ':');
++        const width = std.fmt.parseInt(u32, fields.next() orelse return error.BadPerfVerifyCosts, 10) catch return error.BadPerfVerifyCosts;
++        const ms = std.fmt.parseFloat(f64, fields.next() orelse return error.BadPerfVerifyCosts) catch return error.BadPerfVerifyCosts;
++        if (fields.next() != null or width <= previous or width > max_rows or !std.math.isFinite(ms) or ms <= 0 or ms > 10000)
++            return error.BadPerfVerifyCosts;
++        previous = width;
++        for (out.items) |*c| {
++            if (c.width == width) {
++                c.ms = ms;
++                break;
++            }
++        } else try out.append(gpa, .{ .width = width, .ms = ms });
++    }
++}
++
++fn holdCost(counts: []const u32, neural: []const bool, profiles: []const Profile) f64 {
++    var n: [2]usize = @splat(0);
++    var deepest: [2]i64 = @splat(0);
++    var tables: [2][]const hp.HoldCost = .{ &.{}, &.{} };
++    for (counts, neural, profiles) |d, is_neural, p| {
++        if (!is_neural or d == 0) continue;
++        const group = p.group - 1;
++        n[group] += 1;
++        deepest[group] = @max(deepest[group], @as(i64, d));
++        tables[group] = p.costs;
++    }
++    var sum: f64 = 0;
++    for (n, deepest, tables) |count, depth, costs| {
++        if (count == 0) continue;
++        // The two child hold calls execute sequentially. Extrapolation cannot
++        // make a hold free or negative: retain a small positive lower bound.
++        sum += @max(0.05, hp.holdMs(costs, count, depth));
++    }
++    return sum;
++}
++
++fn price(costs: *const Table, rows: u64, overhead: f64, counts: []const u32,
++    neural: []const bool, profiles: []const Profile) ?f64 {
++    const forward = costs.get(@intCast(rows)) orelse return null;
++    const total = forward + @max(0, overhead) + holdCost(counts, neural, profiles);
++    if (!std.math.isFinite(total) or total <= 0) return null;
++    return total;
++}
++
++/// Greedy search over feasible prefix allocations, retaining the best visited
++/// total expected tokens/ms, not just the last width. Each step considers the
++/// whole marginal group hold cost; a second drafter does not run for free.
++/// The target's mandatory fixed rows are never reduced. Null retains the
++/// upstream policy (disabled, unknown drafter, absent table or bad geometry).
++pub fn allocate(gpa: Allocator, fixed: []const u32, probs: []const []const f64,
++    neural: []const bool, profiles: []const Profile, costs: *const Table,
++    overhead: f64, max_rows: u64) !?[]u32 {
++    if (fixed.len != probs.len or fixed.len != neural.len or fixed.len != profiles.len or
++        fixed.len == 0 or costs.empty() or !std.math.isFinite(overhead)) return null;
++    var enabled = false;
++    var group_tables: [2][]const hp.HoldCost = .{ &.{}, &.{} };
++    for (neural, profiles) |is_neural, p| {
++        if (!is_neural) continue;
++        if (p.group < 1 or p.group > 2 or p.costs.len == 0) return null;
++        enabled = true;
++        const g = p.group - 1;
++        if (group_tables[g].len != 0 and
++            (group_tables[g].ptr != p.costs.ptr or group_tables[g].len != p.costs.len)) return null;
++        group_tables[g] = p.costs;
++    }
++    if (!enabled) return null;
++    var rows: u64 = 0;
++    for (fixed) |f| rows += f;
++    if (rows == 0 or rows > max_rows) return null;
++    const counts = try gpa.alloc(u32, fixed.len);
++    defer gpa.free(counts);
++    @memset(counts, 0);
++    const best = try gpa.alloc(u32, fixed.len);
++    errdefer gpa.free(best);
++    @memset(best, 0);
++    var expected: f64 = @floatFromInt(rows);
++    const initial = price(costs, rows, overhead, counts, neural, profiles) orelse {
++        gpa.free(best);
++        return null;
++    };
++    var best_rate = expected / initial;
++    while (rows < max_rows) {
++        var pick: ?usize = null;
++        var pick_rate: f64 = -1;
++        for (probs, 0..) |p, i| {
++            if (counts[i] >= p.len) continue;
++            const gain = p[counts[i]];
++            if (!std.math.isFinite(gain) or gain < 0 or gain > 1) continue;
++            counts[i] += 1;
++            const total = price(costs, rows + 1, overhead, counts, neural, profiles);
++            counts[i] -= 1;
++            const rate = (expected + gain) / (total orelse continue);
++            if (pick == null or rate > pick_rate or
++                (rate == pick_rate and counts[i] < counts[pick.?])) {
++                pick = i;
++                pick_rate = rate;
++            }
++        }
++        const i = pick orelse break;
++        expected += probs[i][counts[i]];
++        counts[i] += 1;
++        rows += 1;
++        if (pick_rate > best_rate) {
++            best_rate = pick_rate;
++            @memcpy(best, counts);
++        }
++    }
++    return best;
++}
++
++test "separate hold prices can prefer a cheaper child despite higher expensive acceptance" {
++    const a = std.testing.allocator;
++    var costs: Table = .{};
++    defer costs.deinit(a);
++    for (2..9) |width| try costs.put(a, @intCast(width), 10);
++    const cheap = [_]hp.HoldCost{.{ .streams = 1, .depth = 1, .ms = 1 }};
++    const expensive = [_]hp.HoldCost{.{ .streams = 1, .depth = 1, .ms = 100 }};
++    const chosen = (try allocate(a, &.{ 1, 1 }, &.{ &.{0.7}, &.{0.95} }, &.{ true, true },
++        &.{ .{ .group = 1, .costs = &cheap }, .{ .group = 2, .costs = &expensive } }, &costs, 0, 4)).?;
++    defer a.free(chosen);
++    try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, chosen);
++}
++
++test "absent or non-opted-in profiles fall back and mandatory rows are preserved" {
++    const a = std.testing.allocator;
++    var costs: Table = .{};
++    defer costs.deinit(a);
++    try costs.put(a, 2, 10);
++    try std.testing.expect((try allocate(a, &.{ 1, 1 }, &.{ &.{0.8}, &.{} },
++        &.{ true, false }, &.{ .{}, .{} }, &costs, 0, 2)) == null);
++    const cheap = [_]hp.HoldCost{.{ .streams = 1, .depth = 1, .ms = 1 }};
++    const chosen = (try allocate(a, &.{ 1, 1 }, &.{ &.{0.8}, &.{} },
++        &.{ true, false }, &.{ .{ .group = 1, .costs = &cheap }, .{} }, &costs, 0, 2)).?;
++    defer a.free(chosen);
++    try std.testing.expectEqualSlices(u32, &.{ 0, 0 }, chosen);
++}
++
++test "verify overrides replace only observed widths and reject bad calibration" {
++    const a = std.testing.allocator;
++    var values: std.ArrayList(Cost) = .empty;
++    defer values.deinit(a);
++    try values.append(a, .{ .width = 1, .ms = 10 });
++    try values.append(a, .{ .width = 4, .ms = 20 });
++    try overrideCosts(a, &values, 8, "4:15.5,8:23");
++    try std.testing.expectEqual(@as(f64, 10), values.items[0].ms);
++    try std.testing.expectEqual(@as(f64, 15.5), values.items[1].ms);
++    try std.testing.expectEqual(@as(u32, 8), values.items[2].width);
++    try std.testing.expectError(error.BadPerfVerifyCosts, overrideCosts(a, &values, 8, "4:nan"));
++}
+diff --git a/zig/src/families/inkling2/mini_perf.zig b/zig/src/families/inkling2/mini_perf.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/inkling2/mini_perf.zig
+@@ -0,0 +1,75 @@
++//! Opt-in performance experiment settings. Default values preserve the qualified engine.
++const std = @import("std");
++const lanes = @import("lanes");
++const HoldCost = lanes.hold_price.HoldCost;
++
++pub fn enabled(name: [*:0]const u8) bool {
++    const raw = std.c.getenv(name) orelse return false;
++    return std.mem.eql(u8, std.mem.span(raw), "1");
++}
++
++pub fn sharedCap() u32 {
++    const raw = std.c.getenv("TF_INKLING2_PERF_SHARED_DEPTH") orelse return 0;
++    const cap = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
++    return if (cap <= 7) cap else 0;
++}
++
++pub const HoldTable = struct {
++    entries: [112]HoldCost = undefined,
++    len: usize = 0,
++    pub fn slice(t: *const HoldTable, fallback: []const HoldCost) []const HoldCost {
++        return if (t.len > 0) t.entries[0..t.len] else fallback;
++    }
++
++    pub fn fromEnv(name: [*:0]const u8) !HoldTable {
++        const raw = std.c.getenv(name) orelse return .{};
++        return parse(std.mem.span(raw));
++    }
++
++    pub fn parse(raw: []const u8) !HoldTable {
++        var t: HoldTable = .{};
++        var items = std.mem.splitScalar(u8, raw, ',');
++        while (items.next()) |item| {
++            var f = std.mem.splitScalar(u8, item, ':');
++            const streams = std.fmt.parseInt(u32, f.next() orelse return error.BadPerfHoldCosts, 10) catch return error.BadPerfHoldCosts;
++            const depth = std.fmt.parseInt(u32, f.next() orelse return error.BadPerfHoldCosts, 10) catch return error.BadPerfHoldCosts;
++            const ms = std.fmt.parseFloat(f64, f.next() orelse return error.BadPerfHoldCosts) catch return error.BadPerfHoldCosts;
++            if (f.next() != null or streams < 1 or streams > 16 or depth < 1 or depth > 7 or
++                !std.math.isFinite(ms) or ms <= 0 or ms > 10000 or t.len == t.entries.len) return error.BadPerfHoldCosts;
++            for (t.entries[0..t.len]) |v| {
++                if (v.streams == streams and v.depth == depth) return error.BadPerfHoldCosts;
++            }
++            t.entries[t.len] = .{ .streams = streams, .depth = depth, .ms = ms };
++            t.len += 1;
++        }
++        if (t.len == 0) return error.BadPerfHoldCosts;
++        return t;
++    }
++};
++
++pub fn clockNs() u64 {
++    var t: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(.MONOTONIC, &t);
++    return @as(u64, @intCast(t.sec)) * 1_000_000_000 + @as(u64, @intCast(t.nsec));
++}
++
++pub fn noteHold(kind: []const u8, items: []const lanes.drafter.Hold, began: u64) void {
++    var depth: u32 = 0;
++    var low: u64 = std.math.maxInt(u64);
++    var high: u64 = 0;
++    for (items) |it| {
++        depth = @max(depth, it.depth);
++        low = @min(low, it.position);
++        high = @max(high, it.position);
++    }
++    if (items.len > 0) std.log.info("inkperf hold drafter={s} streams={d} depth={d} min_pos={d} max_pos={d} ms={d:.3}",
++        .{ kind, items.len, depth, low, high, @as(f64, @floatFromInt(clockNs() - began)) / 1e6 });
++}
++
++test "hold calibration is bounded, positive and unique" {
++    const t = try HoldTable.parse("1:1:3.7,8:7:6.1");
++    try std.testing.expectEqual(@as(usize, 2), t.len);
++    try std.testing.expectError(error.BadPerfHoldCosts, HoldTable.parse("1:1:3,1:1:4"));
++    try std.testing.expectError(error.BadPerfHoldCosts, HoldTable.parse("0:1:3"));
++    try std.testing.expectError(error.BadPerfHoldCosts, HoldTable.parse("1:1:nan"));
++}
