@@ -9,6 +9,7 @@ import perf_calibrate as C
 import perf_kv_geometry as K
 import perf_kernels as G
 import perf_v3_calibrate as V
+import perf_p2_report as P2
 
 class PerfTest(unittest.TestCase):
     def test_depth_counts(self):
@@ -108,6 +109,18 @@ class PerfTest(unittest.TestCase):
             V.candidate_values({"env_candidates":{key:"8:16384:1:40:140;echo hi"}},"context")
         with self.assertRaises(ValueError):
             V.candidate_values({"env_candidates":{}},"holds")
+
+    def test_compact_scale_geometry_and_shadow_log(self):
+        g=K.geometry(294912)
+        self.assertEqual(g["packed_scale_reserved_bytes"],1152*(2**20))
+        self.assertEqual(g["packed_scale_bytes_by_first_n_active_slots"][1],160*(2**20))
+        self.assertEqual(g["packed_scale_bytes_by_first_n_active_slots"][-1],g["packed_scale_reserved_bytes"])
+        r=P2.summarize("inkperf scale_pages kind=acquire slot=0 mapped=167772160 reserved=1207959552 ms=10.5\n"
+                       "inkperf scale_pages kind=release slot=0 mapped=0 reserved=1207959552 ms=2.0\n"
+                       "dflash2 bv stats (keyed): windows=500 drafts/w=4.000 kept/w=2.000 bv_sim_kept/w=2.100 E_bv/w=2.100 E_chain/w=2.000 row_match keyed=0.5000 best=0.5200")
+        self.assertEqual(r["scale_peak_mapped_bytes"],167772160)
+        self.assertEqual(r["scale_last_mapped_bytes"],0)
+        self.assertEqual(r["shadow_windows_last"]["windows"],500)
 
     def test_phase_label(self):
         text="inkperf kprof phase=verify\n[kprof] 10 launches, 1.0 ms in kernels\n[kprof] 1.0 ms 100.0% 10 calls 100.00 us/call target"

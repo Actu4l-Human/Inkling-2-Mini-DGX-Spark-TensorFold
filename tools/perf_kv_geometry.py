@@ -22,6 +22,9 @@ def geometry(rows,slots=8,visits=8,heads=8,page_mib=2):
     bf16=planes*ceildiv(rows,bf16_rpp)*page
     codes=planes*ceildiv(rows,fp8_rpp)*page
     scales=planes*ceildiv(rows,scale_rpp)*page
+    packed_plane=ceildiv(slots*heads*rows*4,page)*page
+    packed_ranges=[(i*heads*rows*4//page,ceildiv((i+1)*heads*rows*4,page)) for i in range(slots)]
+    packed_by_active=[sum(1 for p in range(packed_plane//page) if any(lo<=p<hi for lo,hi in packed_ranges[:n]))*page*visits*2 for n in range(slots+1)]
     return {"positions_per_slot":rows,"slots":slots,"planes_per_slot":planes,"page_bytes":page,
             "positions_per_page":{"bf16":bf16_rpp,"fp8_codes":fp8_rpp,"fp32_scales":scale_rpp},
             "bf16_page_bytes_per_slot":bf16,"fp8_code_page_bytes_per_slot":codes,
@@ -33,6 +36,9 @@ def geometry(rows,slots=8,visits=8,heads=8,page_mib=2):
             "all_slots_bf16_page_gib":bf16*slots/GIB,
             "all_slots_fp8_separate_page_gib":(codes+scales)*slots/GIB,
             "all_slots_fp8_codes_plus_dense_scales_gib":(codes+planes*rows*4)*slots/GIB,
+            "packed_scale_reserved_bytes":packed_plane*visits*2,
+            "packed_scale_bytes_by_first_n_active_slots":packed_by_active,
+            "packed_scale_scope":"p71 model; dense stride, whole live slot leases; admission reserves all bytes; excludes snapshots",
             "scope":"Target's whole KV planes only. Excludes sliding rings, DSpark BF16 ring, allocator spare, zero page, graph scratch and snapshot COW."}
 
 def main():

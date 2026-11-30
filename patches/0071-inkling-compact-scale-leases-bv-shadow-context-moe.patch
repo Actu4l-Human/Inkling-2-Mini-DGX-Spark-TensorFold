@@ -1,0 +1,450 @@
+Experimental p71: compact idle FP8 scale storage; hybrid DFlash2 BV shadow telemetry; position-gated bit-identical prompt MoE V3.
+All opt-in. Full scale arena remains reserved in the admission ledger; no new capacity claims.
+
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -11,6 +11,7 @@
+ const visit = @import("mini_visit.zig");
+ const mini_vision = @import("mini_vision.zig");
+ const mini_pages = @import("mini_pages.zig");
++const scale_cache = @import("mini_scale_pages.zig");
+ 
+ const DeviceBuffer = cuda.DeviceBuffer;
+ 
+@@ -204,6 +205,7 @@
+     /// TF_INKLING2_SHARED_KV=1: the whole caches on VMM pages a stream maps as it writes (mini_pages.zig).
+     shared_kv: bool = false,
+     pages: ?*mini_pages.Pages = null,
++    scale_pages: ?*scale_cache.ScalePages = null,
+     device: cuda.abi.Device = 0,
+     s: Scratch = undefined,
+     buffers: std.ArrayList(DeviceBuffer) = .empty,
+@@ -322,7 +324,7 @@
+         const per: usize = if (m.kv8) kvw + 4 * @as(usize, t.local.kv) else kvw * 2; // a position's K (or V) bytes
+         // FP8 shared code pages are leased, but full per-head scales stay in
+         // dense per-slot buffers and must remain in the fixed memory estimate.
+-        const dense_scales = if (m.shared_kv and m.kv8) v.count(.full) * m.full.ring * @as(usize, t.local.kv) * 4 * 2 else 0;
++        const dense_scales = if (m.shared_kv and m.kv8 and m.scale_pages == null) v.count(.full) * m.full.ring * @as(usize, t.local.kv) * 4 * 2 else 0;
+         return caches * per * 2 + dense_scales + 2 * v.count(.conv) * 3 * (2 * kvw + 2 * @as(usize, t.hidden)) * 4;
+     }
+ 
+@@ -338,6 +340,8 @@
+         };
+         for (m.buffers.items) |*b| b.free();
+         m.buffers.deinit(m.gpa);
++        if (m.scale_pages) |sp| sp.deinit();
++        m.scale_pages = null;
+         if (m.pages) |p| p.deinit();
+         m.pages = null;
+     }
+@@ -362,7 +366,11 @@
+             if (m.kv8 and !@import("mini_perf.zig").enabled("TF_INKLING2_PERF_FP8_PAGES")) return error.Inkling2SharedKvFp8;
+             if (@as(usize, t.local.dim) != 128) return error.Inkling2PagesUnaligned;
+             const bytes: usize = if (m.kv8) 128 else mini_pages.row_bytes;
+-            if (m.planned == null) m.pages = try mini_pages.Pages.openWithRowBytes(m.gpa, m.d, m.device, m.w.plan.visits.count(.full), m.slots, t.local.kv, m.full.ring, bytes);
++            if (m.planned == null) {
++                m.pages = try mini_pages.Pages.openWithRowBytes(m.gpa, m.d, m.device, m.w.plan.visits.count(.full), m.slots, t.local.kv, m.full.ring, bytes);
++                if (m.kv8 and @import("mini_perf.zig").enabled("TF_INKLING2_PERF_COMPACT_SCALES"))
++                    m.scale_pages = try scale_cache.ScalePages.open(m.gpa, m.d, m.device, m.slots, m.w.plan.visits.count(.full), t.local.kv, m.full.ring);
++            }
+         }
+         var fulls: usize = 0;
+         for (m.w.plan.visits.slice(), 0..) |step, i| {
+@@ -372,9 +380,9 @@
+             for (0..2) |side| {
+                 if (full and m.shared_kv) {
+                     m.kv[side][i] = if (m.pages) |p| p.base(fulls, side) else 0;
+-                    // Dense scales preserve the kernels' original [slot][head][ring] layout.
+-                    // alloc() counts them in the plan as well as the real allocation.
+-                    if (m.kv8) m.kvs[side][i] = try m.alloc(m.slots * len * @as(usize, t.local.kv) * 4);
++                    // The experimental arena keeps the same dense logical layout.
++                    // During the plan, count the original dense allocation conservatively.
++                    if (m.kv8) m.kvs[side][i] = if (m.scale_pages) |sp| sp.base(fulls, side) else try m.alloc(m.slots * len * @as(usize, t.local.kv) * 4);
+                     continue;
+                 }
+                 m.kv[side][i] = try m.alloc(m.slots * len * kvw * @as(usize, if (m.kv8) 1 else 2));
+@@ -778,6 +786,7 @@
+         }
+         if (rows == 0 or rows > @as(usize, if (prompt) prompt_rows else round_rows) or (prompt and chains.len != 1)) return error.TooManyRows;
+         if (chains.len > round_rows or heads > round_rows or head0 + heads > rows) return error.TooManyRows;
++        if (m.scale_pages) |sp| for (chains) |ch| try sp.acquire(ch.slot);
+         for (chains) |ch| if (ch.p0 == 0) try m.clear(s, ch.slot);
+         // shared KV: the pages each chain's rows write are the slot's own before any launch (or graph replay)
+         if (m.pages) |p| for (chains) |ch| try p.ensure(s, ch.slot, ch.p0, ch.p0 + ch.tokens.len);
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -474,6 +474,8 @@
+         if (full and !(full_ok and bv.on() and bv.fullOn() and bv.fullEligible(l.rule_host) and x.x.draws.law_full_at_fn != null)) return null;
+         if (w.masks.len != 0 or w.parents != null or w.held != 0 or w.tokens.len == 0 or w.tokens.len > bv.max_drafts) return null;
+         const laws = d.laws(w.stream, w.positions[0]) orelse return null;
++        // Hybrid is shadow-only even if someone bypassed launcher validation.
++        if (std.c.getenv("TF_INKLING2_DSPARK_DIR") != null and !laws.keyed) return null;
+         if (w.tokens.len > laws.drafts.len or !std.mem.eql(u32, w.tokens, laws.drafts[0..w.tokens.len])) return null;
+         if (full and laws.keyed) return null;
+         return laws;
+@@ -580,6 +582,10 @@
+                 x.lanes.removeByPtr(got.key_ptr);
+                 return error.NoFreeSlot;
+             };
++            if (x.m.scale_pages) |sp| sp.acquire(slot) catch |err| {
++                x.lanes.removeByPtr(got.key_ptr);
++                return err;
++            };
+             got.value_ptr.* = .{ .slot = slot, .last = x.slot_bufs[2 * slot].ptr, .rule = x.slot_bufs[2 * slot + 1].ptr };
+             x.free[slot] = false;
+         }
+@@ -632,6 +638,7 @@
+     pub fn restoreState(x: *Mini, owner: ?*anyopaque, k: *const snap.Saved) !void {
+         const s: *const Stream = @ptrCast(@alignCast(owner orelse return error.NoOwner));
+         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
++        if (x.m.scale_pages) |sp| try sp.acquire(l.slot);
+         try snap.restore(x.m, x.s, l.slot, k);
+         l.len = k.at;
+     }
+@@ -1013,6 +1020,7 @@
+             if (x.vision) |v| v.clear(l.slot);
+             // shared KV: the stream's pages go back to the pool (its snapshots keep theirs)
+             if (x.m.pages) |pg| pg.releaseSlot(x.s, l.slot, pg.keep) catch |e| std.log.err("Inkling 2 Mini: releasing slot {d}'s KV pages: {s}", .{ l.slot, @errorName(e) });
++            if (x.m.scale_pages) |sp| sp.release(x.s, l.slot) catch |err| std.log.err("Inkling scale page release: {s}", .{@errorName(err)});
+             x.free[l.slot] = true;
+             l.rows.deinit(x.gpa);
+         }
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -142,7 +142,9 @@
+         .vision = own.v,
+         .shared_pages = if (own.m.pages) |p| .{
+             .fixed_bytes = 0, // every stream's own state is allocated already
+-            .scratch = (1 + mini_pages.pool_cap + p.g.slots * p.g.slotPlanes() * p.keep) * p.g.page_bytes, // zero page, pool, kept slot pages
++            // Reserve all scale bytes in the ledger: lazy maps reduce idle physical
++            // memory, but do NOT advertise extra KV admission capacity yet.
++            .scratch = (1 + mini_pages.pool_cap + p.g.slots * p.g.slotPlanes() * p.keep) * p.g.page_bytes + (if (own.m.scale_pages) |sp| sp.reservedBytes() else 0),
+             .token_bytes = p.g.bytesAt(1) / p.g.rowsPerPage() + (if (own.draft_pages) @as(usize, dspark.page_token_bytes) else 0),
+             .page_tokens = @intCast(p.g.rowsPerPage()),
+             .lookahead = be.verify_rows,
+@@ -165,6 +167,12 @@
+             if (own.draft_pages) ds.pageGlobal(own.m.device, own.m.pages.?.g.rowsPerPage());
+             const f = try dflash.Drafter.init(gpa, io, own.m.d, own.s, &own.w, &own.k, own.m.context, dir);
+             errdefer f.deinit();
++            const shadow_bv = @import("mini_bv.zig");
++            // Attach only for keyed-output diagnostics. Hybrid active BV is not enabled.
++            if (@import("mini_perf.zig").enabled("TF_INKLING2_PERF_HYBRID_BV_SHADOW") and shadow_bv.stats() and !shadow_bv.on()) {
++                try own.b.attachDFlash(f);
++                std.log.info("Inkling hybrid DFlash2 Block Verification: keyed-output shadow statistics only", .{});
++            }
+             const h = try hybrid.Hybrid.init(gpa, ds, f, hybrid.limitFromEnv());
+             own.m.drafter_window = null; // DSpark reads every prompt row's taps: no prompt trim
+             std.log.info("Inkling 2 Mini drafters: DFlash2 ({s}) below {d} prompt tokens, DSpark ({s}) from there; {d:.2} GiB fixed, {d:.2} GiB a stream{s}", .{ dir, h.limit, std.mem.span(dd), gib(h.fixedBytes()), gib(dflash.laneBytes() + ds.streamBytes()), if (own.draft_pages) " (DSpark's global ring on leased pages)" else "" });
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -1276,7 +1276,8 @@
+                     keys[s].bv = 1;
+                     l.bv = true;
+                     l.bv_stats = false;
+-                } else if (std.c.getenv("TF_INKLING2_DSPARK_DIR") == null and bv.stats() and bv.eligible(r)) {
++                } else if (bv.stats() and bv.eligible(r) and (std.c.getenv("TF_INKLING2_DSPARK_DIR") == null or
++                    (@import("mini_perf.zig").enabled("TF_INKLING2_PERF_HYBRID_BV_SHADOW") and !bv.on()))) {
+                     // the keyed race as before, its rows' laws exported for TF_INKLING2_DFLASH2_BV_STATS
+                     keys[s].bv = 2;
+                     l.bv = true;
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -43,6 +43,7 @@
+     _ = mini_backend;
+     _ = mini_snap;
+     _ = @import("mini_pages.zig");
++    _ = @import("mini_scale_pages.zig");
+     _ = mini_image;
+     _ = mini_vision;
+     _ = mini_ref;
+diff --git a/zig/src/cuda/experts.zig b/zig/src/cuda/experts.zig
+--- a/zig/src/cuda/experts.zig
++++ b/zig/src/cuda/experts.zig
+@@ -576,7 +576,26 @@
+     }
+ 
+     /// A promptMoeV2 form: the plan's tile (pairs an item), the down's column warps, the entries' index.
+-    pub const V2 = struct { tile: usize, down_wn: usize, fi: usize };
++    pub const V2 = struct {
++        tile: usize,
++        down_wn: usize,
++        fi: usize,
++        allow_v3: bool = true,
++
++        pub fn withContext(md: V2, positions: u64, minimum: u64) V2 {
++            var selected = md;
++            selected.allow_v3 = md.allow_v3 and positions >= minimum;
++            return selected;
++        }
++    };
++
++    /// Opt-in threshold for the bit-identical 128-pair V2/V3 tiles only.
++    /// Never switch the E2 attention/loop accumulation order by chunk size.
++    pub fn promptMoeV3MinPos() u64 {
++        const S = struct { var value: ?u64 = null; };
++        if (S.value == null) S.value = if (std.c.getenv("TF_INKLING2_PERF_MOE_V3_MIN_POS")) |raw| std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 0 else 0;
++        return S.value.?;
++    }
+     const v2_up_names = [2][:0]const u8{ "tf_nvfp4_prompt_softcap_tc_qq_v2", "tf_nvfp4_prompt_softcap_tc_qq_v2_h" };
+     const v2_down_names = [2][:0]const u8{ "tf_nvfp4_prompt_down_tc_q_v2", "tf_nvfp4_prompt_down_tc_q_v2_r8" };
+     /// 64-pair items (the 64-row tiles); 128-pair items (the gate-up in two halves, the down 8 row tiles a warp).
+@@ -633,7 +652,7 @@
+             a.add(caps[1]);
+             a.add(@as(i32, -1));
+             const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = promptQSmemRows(2, wn, 64) };
+-            try launch_.launch(if (md.fi == 1 and promptMoeV3()) e.v3_up else e.v2_up[md.fi], cfg, s, &a);
++            try launch_.launch(if (md.fi == 1 and md.allow_v3 and promptMoeV3()) e.v3_up else e.v2_up[md.fi], cfg, s, &a);
+         }
+         const wn = md.down_wn;
+         const nb = l.dims / cols;
+@@ -651,7 +670,7 @@
+         a.add(@as(f32, 0.0));
+         a.add(@as(i32, -1));
+         const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = promptQSmemRows(1, wn, md.tile) };
+-        try launch_.launch(if (md.fi == 1 and promptMoeV3()) e.v3_down else e.v2_down[md.fi], cfg, s, &a);
++        try launch_.launch(if (md.fi == 1 and md.allow_v3 and promptMoeV3()) e.v3_down else e.v2_down[md.fi], cfg, s, &a);
+     }
+ 
+     /// Prompt rows on a plan of at most `items` items of 64 pairs: up (relu^2 or SwiGLU by the layer), bf16 sums down.
+@@ -733,3 +752,13 @@
+ test {
+     _ = @import("experts_host_test.zig"); // Grouped's refusals before any launch
+ }
++
++test "contextual prompt MoE selection changes only the tile implementation" {
++    const md: Nvfp4Experts.V2 = .{ .tile = 128, .down_wn = 4, .fi = 1 };
++    const short = md.withContext(4095, 4096);
++    const long = md.withContext(4096, 4096);
++    try std.testing.expect(!short.allow_v3 and long.allow_v3);
++    try std.testing.expectEqual(short.tile, long.tile);
++    try std.testing.expectEqual(short.fi, long.fi);
++    try std.testing.expect(md.withContext(1, 0).allow_v3);
++}
+diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling2/mini_visit.zig
+--- a/zig/src/families/inkling2/mini_visit.zig
++++ b/zig/src/families/inkling2/mini_visit.zig
+@@ -697,7 +697,8 @@
+             if (v2) |md| {
+                 const act_codes = m.s.act;
+                 const act_scales = m.s.act + std.mem.alignForward(usize, pairs * (t.expert_inter / 2), 256);
+-                try k.nv.runPromptV2(s, md, m.s.x_tc_codes, m.s.x_tc_scales, h, t.topk, t.expert_inter, L.experts, m.s.plan, act_codes, act_scales, m.s.y, items);
++                const selected = md.withContext(@as(u64, r.last_pos) + 1, cuda.experts.Nvfp4Experts.promptMoeV3MinPos());
++                try k.nv.runPromptV2(s, selected, m.s.x_tc_codes, m.s.x_tc_scales, h, t.topk, t.expert_inter, L.experts, m.s.plan, act_codes, act_scales, m.s.y, items);
+             } else if (cuda.experts_mx.prefillTcFusedQ()) {
+                 const act_codes = m.s.act;
+                 const act_scales = m.s.act + std.mem.alignForward(usize, pairs * (t.expert_inter / 2), 256);
+diff --git a/zig/src/families/inkling2/mini_scale_pages.zig b/zig/src/families/inkling2/mini_scale_pages.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/inkling2/mini_scale_pages.zig
+@@ -0,0 +1,205 @@
++//! Experimental FP8 full-cache scales: keep CUDA's dense [slot][head][ring]
++//! addressing, reserve one aligned VA range per visit/side, and back only
++//! active slots with physical pages. A boundary page can contain disjoint
++//! bytes of two slots; references are for allocation lifetime, not prefix COW.
++//! Snapshots still copy scales verbatim. No scale compression or kernel ABI
++//! change. Budget the entire arena up front, even though mapping is lazy.
++const std = @import("std");
++const cuda = @import("cuda");
++
++pub const Span = struct { first: usize, end: usize };
++
++pub const Geometry = struct {
++    slots: usize,
++    planes: usize,
++    slot_bytes: usize,
++    page_bytes: usize,
++
++    pub fn planePages(g: Geometry) usize {
++        return std.math.divCeil(usize, g.slots * g.slot_bytes, g.page_bytes) catch unreachable;
++    }
++
++    pub fn bytes(g: Geometry) usize {
++        return g.planes * g.planePages() * g.page_bytes;
++    }
++
++    pub fn span(g: Geometry, slot: usize) Span {
++        return .{
++            .first = slot * g.slot_bytes / g.page_bytes,
++            .end = std.math.divCeil(usize, (slot + 1) * g.slot_bytes, g.page_bytes) catch unreachable,
++        };
++    }
++};
++
++const Page = struct {
++    handle: ?u64 = null,
++    refs: usize = 0,
++};
++
++pub const ScalePages = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    vmm: cuda.arena.Vmm,
++    g: Geometry,
++    pages: []Page,
++    active: []bool,
++    mapped: usize = 0,
++    poisoned: bool = false,
++    trace: bool,
++
++    pub fn open(gpa: std.mem.Allocator, d: *const cuda.Driver, device: cuda.abi.Device, slots: usize, visits: usize, heads: usize, ring: usize) !*ScalePages {
++        if (slots == 0 or visits == 0 or heads == 0 or ring == 0) return error.BadScaleGeometry;
++        var vmm = try cuda.arena.Vmm.load(d, device);
++        errdefer vmm.close();
++        const g: Geometry = .{ .slots = slots, .planes = visits * 2, .slot_bytes = ring * heads * @sizeOf(f32), .page_bytes = vmm.granularity };
++        const pages = try gpa.alloc(Page, g.planes * g.planePages());
++        errdefer gpa.free(pages);
++        @memset(pages, .{});
++        const active = try gpa.alloc(bool, slots);
++        errdefer gpa.free(active);
++        @memset(active, false);
++        try vmm.reserveRange(g.bytes());
++        const x = try gpa.create(ScalePages);
++        x.* = .{ .gpa = gpa, .d = d, .vmm = vmm, .g = g, .pages = pages, .active = active,
++            .trace = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_SCALE_TRACE") };
++        std.log.info("Inkling FP8 scale pages: reserved={d} bytes page={d} slot_bytes={d} planes={d} (lazy; full budget reserved)", .{ g.bytes(), g.page_bytes, g.slot_bytes, g.planes });
++        return x;
++    }
++
++    pub fn reservedBytes(x: *const ScalePages) usize {
++        return x.g.bytes();
++    }
++
++    /// Base of [slots][heads][ring], not a pointer to an individual slot.
++    pub fn base(x: *const ScalePages, visit: usize, side: usize) u64 {
++        return x.vmm.va + (visit * 2 + side) * x.g.planePages() * x.g.page_bytes;
++    }
++
++    fn address(x: *const ScalePages, index: usize) u64 {
++        return x.vmm.va + index * x.g.page_bytes;
++    }
++
++    fn acquirePage(x: *ScalePages, index: usize) !void {
++        const page = &x.pages[index];
++        if (page.handle == null) {
++            const handle = try x.vmm.allocPhysical(x.d, x.g.page_bytes);
++            errdefer x.vmm.freePhysical(handle, x.g.page_bytes);
++            try x.vmm.mapPhysical(x.d, x.address(index), x.g.page_bytes, handle);
++            page.handle = handle;
++            x.mapped += 1;
++        }
++        page.refs += 1;
++    }
++
++    /// On an unmap error keep the handle and mapping; fail closed for future
++    /// acquisitions. Never release a handle whose unmap did not succeed.
++    fn releasePage(x: *ScalePages, index: usize) void {
++        const page = &x.pages[index];
++        std.debug.assert(page.refs > 0);
++        page.refs -= 1;
++        if (page.refs != 0) return;
++        if (page.handle) |handle| {
++            x.vmm.unmapPhysical(x.d, x.address(index), x.g.page_bytes) catch |err| {
++                x.poisoned = true;
++                std.log.err("Inkling scale page unmap failed: {s}", .{@errorName(err)});
++                return;
++            };
++            x.vmm.freePhysical(handle, x.g.page_bytes);
++            page.handle = null;
++            x.mapped -= 1;
++        }
++    }
++
++    fn releasePrefix(x: *ScalePages, slot: usize, count: usize) void {
++        const span = x.g.span(slot);
++        var left = count;
++        for (0..x.g.planes) |plane| {
++            for (span.first..span.end) |i| {
++                if (left == 0) return;
++                x.releasePage(plane * x.g.planePages() + i);
++                left -= 1;
++            }
++        }
++    }
++
++    /// Called before a lane restores a snapshot or launches any forward.
++    /// Partial acquisitions roll back only their own page references.
++    pub fn acquire(x: *ScalePages, slot: usize) !void {
++        if (slot >= x.g.slots) return error.BadScaleSlot;
++        if (x.poisoned) return error.ScalePagesPoisoned;
++        if (x.active[slot]) return;
++        const began = if (x.trace) @import("mini_perf.zig").clockNs() else 0;
++        const span = x.g.span(slot);
++        var done: usize = 0;
++        errdefer x.releasePrefix(slot, done);
++        for (0..x.g.planes) |plane| {
++            for (span.first..span.end) |i| {
++                try x.acquirePage(plane * x.g.planePages() + i);
++                done += 1;
++            }
++        }
++        x.active[slot] = true;
++        x.note("acquire", slot, began);
++    }
++
++    /// A scale page can be freed only after every reader/writer on the
++    /// target stream has completed. Other live slots' shared edges stay mapped.
++    pub fn release(x: *ScalePages, s: cuda.Stream, slot: usize) !void {
++        if (slot >= x.g.slots) return error.BadScaleSlot;
++        if (!x.active[slot]) return;
++        const began = if (x.trace) @import("mini_perf.zig").clockNs() else 0;
++        s.synchronize() catch |err| {
++            x.poisoned = true;
++            return err;
++        };
++        const span = x.g.span(slot);
++        x.releasePrefix(slot, x.g.planes * (span.end - span.first));
++        x.active[slot] = false;
++        x.note("release", slot, began);
++        if (x.poisoned) return error.ScalePagesPoisoned;
++    }
++
++    fn note(x: *const ScalePages, kind: []const u8, slot: usize, began: u64) void {
++        if (!x.trace) return;
++        std.log.info("inkperf scale_pages kind={s} slot={d} mapped={d} reserved={d} ms={d:.3}", .{
++            kind, slot, x.mapped * x.g.page_bytes, x.g.bytes(),
++            @as(f64, @floatFromInt(@import("mini_perf.zig").clockNs() - began)) / 1e6,
++        });
++    }
++
++    pub fn deinit(x: *ScalePages) void {
++        _ = x.d.api.cuCtxSynchronize();
++        for (x.pages, 0..) |page, i| if (page.handle) |handle| {
++            x.vmm.unmapPhysical(x.d, x.address(i), x.g.page_bytes) catch |err| {
++                std.log.err("Inkling scale page teardown unmap failed: {s}", .{@errorName(err)});
++                continue;
++            };
++            x.vmm.freePhysical(handle, x.g.page_bytes);
++        };
++        x.vmm.close();
++        const gpa = x.gpa;
++        gpa.free(x.active);
++        gpa.free(x.pages);
++        gpa.destroy(x);
++    }
++};
++
++test "scale geometry packs neighboring slots without changing the dense stride" {
++    const g: Geometry = .{ .slots = 8, .planes = 16, .slot_bytes = 294912 * 8 * 4, .page_bytes = 2 << 20 };
++    try std.testing.expectEqual(@as(usize, 36), g.planePages());
++    try std.testing.expectEqual(@as(usize, 1152 << 20), g.bytes());
++    try std.testing.expectEqual(Span{ .first = 0, .end = 5 }, g.span(0));
++    try std.testing.expectEqual(Span{ .first = 4, .end = 9 }, g.span(1));
++    try std.testing.expectEqual(Span{ .first = 31, .end = 36 }, g.span(7));
++    // Union of all active slots is the dense plane; no per-head page padding.
++    var refs: [36]usize = @splat(0);
++    for (0..g.slots) |slot| {
++        const span = g.span(slot);
++        for (span.first..span.end) |i| refs[i] += 1;
++    }
++    try std.testing.expectEqual(@as(usize, 2), refs[4]);
++    const first = g.span(0);
++    for (first.first..first.end) |i| refs[i] -= 1;
++    try std.testing.expectEqual(@as(usize, 1), refs[4]); // neighbor remains live
++    try std.testing.expectEqual(@as(usize, 0), refs[3]);
++}

@@ -30,7 +30,7 @@ TUNING = re.compile(r"^(TF_INKLING2_|TF_QMMF_|TF_CK8_|TF_NVFP4_|TF_REASONING_|TF
 # Never save the complete Docker environment, API keys or request text.
 def tuning(env):
     return {k: v for k, v in sorted(env.items()) if TUNING.match(k) and
-            k not in IGNORE and not re.search(r"KEY|TOKEN|SECRET|PASSWORD|AUTH", k.replace("TOKENS","ROWS"), re.I)}
+            k not in IGNORE and not re.search(r"(?:^|_)(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|BEARER_TOKEN|SECRET|PASSWORD|TOKEN|KEY)$", k, re.I)}
 
 # PREFILL_TOKENS is an ordinary numeric tuning value, not a credential.
 def signature(env):

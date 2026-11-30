@@ -34,3 +34,45 @@ scripts/perf-campaign.sh long --execute
 
 ## Qualification
 Run selected correctness checks on every proposed promotion and full validation before a qualified deployment. Do not alter default production flags or use old calibrations across a new build.
+
+## P2 — p71 engine experiments (not yet compiled or qualified)
+
+The original p70-v3 engine and the launcher-only campaign implementation are preserved on `unbound-perf-p70-v3` and `unbound-perf-p70-campaigns`. The new patch 0071 uses image suffix `-p71-v3`; the p70 image is not overwritten. All additions default off.
+
+| Profile | Change |
+|---|---|
+| v3-fp8-fcfs-compact-scales | Dense logical FP32 scale layout; physical pages leased only for live slots |
+| trace-v3-fcfs-compact-scales | Also records per-lease map/release cost; diagnostic only |
+| v3-fp8-fcfs-bv-baseline | Sparse top-k=20, keyed hybrid baseline |
+| v3-fp8-fcfs-bv-shadow | DFlash2-only shadow statistics inside hybrid; actual picks remain keyed |
+| v3-fp8-fcfs-context-moe | V2 below the absolute position threshold and V3 above (128-pair bit-equivalent implementations; default threshold 8192) |
+
+### Compact scale allocator
+
+The old dense whole-attention scale buffers remain logically contiguous with the same [slot][head][ring] indexing. The new VMM arena packs all heads within each visit/side plane, rounds only the plane boundary, and shares a physical boundary page across disjoint slot byte ranges by reference count. A slot is acquired before prompt restoration and forward, released only after stream synchronization, and partially acquired references are unwound on failure. Snapshots still copy scales verbatim; no scale quantization or change to CUDA strides. Full potential scale allocation is conservatively charged as scratch in the ledger, so reduced idle physical allocation is NOT an increase in advertised context admission.
+
+At the observed 294912-position ring, 8 slots, 8 heads and 8 full visits, 2 MiB pages: dense scale storage is 1152 MiB; one slot requires 160 MiB of mapped scale pages. Actual CUDA granularity is discovered at load; boundary-page sharing and live slot order affect usage. These are geometry estimates, not measured memory savings or latency gains. Per-slot leasing can increase admission latency and must be measured.
+
+### Hybrid Block Verification
+
+Upstream active BV is still standalone DFlash2 only. The new shadow path attaches DFlash2 law telemetry to the hybrid backend only when statistics are enabled and active BV is disabled. It rejects non-keyed laws in the hybrid verifier, so stats do not replace actual tokens. Compare sparse baseline and shadow token hashes, exactness and acceptance by route. The shadow counterfactual is not a proof that active BV is valid under hybrid grants, copy proposals, context/adaptive scheduling or grammar constraints. Active hybrid BV remains blocked pending stopping-rule proof, distribution tests and quality qualification.
+
+### Context-dependent prefill
+
+Only the upstream bit-identical V2/V3 MoE implementations can switch by absolute prompt position. The FA2/loop/row-TC E2 accumulation order is held constant across chunk boundaries. Context-threshold gains are hypotheses, not measured results.
+
+### Test
+```bash
+bash tests/config-test.sh && bash scripts/test-engine.sh
+# Optional host tests using pinned Zig: bash scripts/test-engine.sh --host-tests
+scripts/perf-campaign.sh p2 --plan
+# First establish baseline compile and runtime.
+PERF_STREAMS=1,4,8 PERF_PADS=0,12000 PERF_REPS=1 scripts/perf-run.sh v3-fp8-fcfs --execute
+# Then qualify one P2 profile at a time, including exactness, prompt reuse,
+# 32K/200K retrieval, slot churn and concurrent mixed prompts.
+scripts/perf-campaign.sh p2 --execute
+PERF_STREAMS=1,4,8 PERF_PADS=0,12000 PERF_TOKENS=512 PERF_BUDGET=128 scripts/perf-run.sh trace-v3-fcfs-compact-scales --execute
+# Use the exact log path printed by the runner:
+python3 tools/perf_p2_report.py validation/perf/TRACE.log
+```
+All P2 benchmark profiles use the existing completion/budget gate except diagnostic traces. No build or hardware qualification is implied by the source changes. Recollect calibration for p71; p70 calibration bundles are intentionally rejected on p71.

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 campaign="${1:-long}"
 action="${2:---plan}"
-[[ $# -le 2 && ( "$action" == --plan || "$action" == --execute ) ]] || { echo "Usage: $0 [long|trace|pricing] [--plan|--execute]" >&2; exit 2; }
+[[ $# -le 2 && ( "$action" == --plan || "$action" == --execute ) ]] || { echo "Usage: $0 [long|trace|pricing|p2] [--plan|--execute]" >&2; exit 2; }
 export PERF_PREFILL_TOKENS="${PERF_PREFILL_TOKENS:-4096}"
 case "$campaign" in
   long)
@@ -30,6 +30,16 @@ case "$campaign" in
     export PERF_TOKENS="${PERF_TOKENS:-8192}" PERF_BUDGET="${PERF_BUDGET:-1024}"
     # Counterbalanced against FCFS baseline, not the historical stock scheduler.
     for profile in v3-fp8-fcfs v3-fp8-fcfs-shared-costs v3-fp8-fcfs-adaptive v3-fp8-fcfs-adaptive v3-fp8-fcfs-shared-costs v3-fp8-fcfs; do
+      scripts/perf-run.sh "$profile" "$action"
+    done ;;
+  p2)
+    export PERF_REPS="${PERF_REPS:-1}" PERF_TOKENS="${PERF_TOKENS:-8192}" PERF_BUDGET="${PERF_BUDGET:-1024}"
+    export PERF_STREAMS="${PERF_STREAMS:-1,4,8}" PERF_PADS="${PERF_PADS:-0,12000,32000}"
+    for profile in v3-fp8-fcfs v3-fp8-fcfs-compact-scales v3-fp8-fcfs-context-moe; do
+      scripts/perf-run.sh "$profile" "$action"
+    done
+    # A different sampling workload: only compare these two arms.
+    for profile in v3-fp8-fcfs-bv-baseline v3-fp8-fcfs-bv-shadow; do
       scripts/perf-run.sh "$profile" "$action"
     done ;;
   *) echo "Unknown campaign: $campaign" >&2; exit 2 ;;

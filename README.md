@@ -168,7 +168,7 @@ Prefill doesn't depend on the drafter.
 
 ## Unbound-perf — experimental, not qualified
 
-**Recipe v3 integrated (patches 0052–0070):** upstream `df1a5ab` is reconciled with the p51 engine; the new image is `tensorfold-inkling2-perf:c4-dc2ca8a-p70-v3`. All v3 launcher flags default off; `p51-compat` selects the previous FP8 workload configuration. This is an unqualified source integration, not a measured v3 result. See [integration notes and test order](docs/V3-INTEGRATION.md).
+**Recipe v3 integrated (patches 0052–0070):** upstream `df1a5ab` is reconciled with the p51 engine; the new image is `tensorfold-inkling2-perf:c4-dc2ca8a-p70-v3`. All v3 launcher flags default off; `p51-compat` selects the previous FP8 workload configuration. The original integrated image was qualified in selected tests, including v3 + FCFS at 11.25 s representative 8×12K TTFT and 181.24 wall tok/s over six repetitions. The new p71 experimental engine and P0–P2 profiles are documented in [next optimization cycle](docs/P70-NEXT.md); p70 is preserved. See [integration notes and test order](docs/V3-INTEGRATION.md).
 
 The first 41 engine patches are identical to the qualified source. Patches 0042 and 0043 built successfully on the Spark and adaptive quick/mixed tests passed. Patches 0044–0050 are new experimental prototypes. Do not replace the qualified image or deployment; defaults for the experimental branch use a separate image tag, container, port and state directory. The stable reference is `unbound-next` (qualified source `4312b5d`, documentation/profile freeze plus updated configuration test).
 

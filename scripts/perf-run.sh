@@ -6,7 +6,7 @@ profile="${1:-baseline}"
 execute="${2:---plan}"
 [[ $# -le 2 && ( "$execute" == --plan || "$execute" == --execute ) ]] || { echo "Usage: $0 PROFILE [--plan|--execute]" >&2; exit 2; }
 export PERF_PROFILE="$profile"
-export IMAGE=tensorfold-inkling2-perf:c4-dc2ca8a-p70-v3 CONTAINER_NAME=inkling2-mini-perf
+export IMAGE=tensorfold-inkling2-perf:c4-dc2ca8a-p71-v3 CONTAINER_NAME=inkling2-mini-perf
 export STATE_DIR="${PERF_STATE_DIR:-$HOME/.local/state/inkling2-mini-perf}"
 export HOST=127.0.0.1 PORT="${PERF_PORT:-8889}"
 export MODEL_VARIANT=unbound HF_REVISION=14d5c3e1ced6140d2f150feb74e4c60f65be7bf5 MODEL_FETCH=0 DRAFTER_FETCH=0
@@ -38,7 +38,7 @@ v3_reset
 case "$profile" in
   baseline) ;;
   p51-compat) export KV_DTYPE=fp8 TF_INKLING2_PERF_FP8_PAGES=1 ;;
-  v3-prefill|v3-decode|v3-bf16x|v3-hotvocab|v3-fp8-hybrid|v3-fp8-fcfs|v3-fp8-fcfs-shared-costs|v3-fp8-fcfs-adaptive|v3-fp8-fcfs-adaptive-covered|v3-fp8-fcfs-adaptive-calibrated|v3-fp8-fcfs-depth|trace-v3-fcfs|trace-v3-fcfs-adaptive|trace-v3-fcfs-depth|v3-fp8-shared-costs|v3-fp8-adaptive|v3-full)
+  v3-prefill|v3-decode|v3-bf16x|v3-hotvocab|v3-fp8-hybrid|v3-fp8-fcfs|v3-fp8-fcfs-shared-costs|v3-fp8-fcfs-adaptive|v3-fp8-fcfs-adaptive-covered|v3-fp8-fcfs-adaptive-calibrated|v3-fp8-fcfs-depth|v3-fp8-fcfs-compact-scales|v3-fp8-fcfs-bv-baseline|v3-fp8-fcfs-bv-shadow|v3-fp8-fcfs-context-moe|trace-v3-fcfs-compact-scales|trace-v3-fcfs|trace-v3-fcfs-adaptive|trace-v3-fcfs-depth|v3-fp8-shared-costs|v3-fp8-adaptive|v3-full)
     export KV_DTYPE=fp8 TF_INKLING2_PERF_FP8_PAGES=1
     case "$profile" in
       v3-prefill) v3_enable_prefill ;;
@@ -63,6 +63,18 @@ case "$profile" in
         esac
         case "$profile" in
           trace-v3-fcfs*) export TF_INKLING2_PERF_TRACE=1 TF_INKLING2_VERIFY_TRACE=1 TF_SHARED_PRICE_LOG=1 ;;
+        esac
+        case "$profile" in
+          v3-fp8-fcfs-compact-scales|trace-v3-fcfs-compact-scales)
+            export TF_INKLING2_PERF_COMPACT_SCALES=1
+            if [[ "$profile" == trace-* ]]; then export TF_INKLING2_PERF_SCALE_TRACE=1; fi ;;
+          v3-fp8-fcfs-bv-baseline|v3-fp8-fcfs-bv-shadow)
+            export TOP_K=20 TF_INKLING2_COPY_DRAFTS=0 TF_INKLING2_DRAFT_KEYED=1
+            if [[ "$profile" == *shadow ]]; then
+              export TF_INKLING2_DFLASH2_BV_STATS=1 TF_INKLING2_PERF_HYBRID_BV_SHADOW=1
+            fi ;;
+          v3-fp8-fcfs-context-moe)
+            export TF_INKLING2_PERF_MOE_V3_MIN_POS="${PERF_MOE_V3_MIN_POS:-8192}" ;;
         esac
         case "$profile" in
           v3-fp8-fcfs-depth|trace-v3-fcfs-depth)
@@ -197,6 +209,7 @@ case "$workload" in code|prose) ;; *) echo "Invalid PERF_WORKLOAD" >&2; exit 2 ;
 echo "Profile=$profile  container=$CONTAINER_NAME  image=$IMAGE  endpoint=$API_URL"
 echo "Drafter=$DRAFTER top_k=$TOP_K"
 echo "Depth cap=$TF_INKLING2_PERF_SHARED_DEPTH calibration=${PERF_CALIBRATION_JSON:-none}"
+echo "P2: compact_scales=$TF_INKLING2_PERF_COMPACT_SCALES shadow_bv=$TF_INKLING2_PERF_HYBRID_BV_SHADOW moe_v3_min_pos=$TF_INKLING2_PERF_MOE_V3_MIN_POS"
 v3_print
 echo "Workload streams=$streams pads=$pads reps=$reps tokens=$tokens budget=$budget cache=$cache_mode effort=$effort seed=$seed workload=$workload"
 echo "Context=$CONTEXT KV=$KV_DTYPE shared=$SHARED_KV NVTC=$TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS MXTC=$TF_INKLING2_PERF_MXFP8_TC_MIN_ROWS fused=$TF_INKLING2_PERF_MOE_CONV_FUSED phase=${TF_KPROF_PHASE:-none}"

@@ -73,7 +73,7 @@ fi
 env -i PATH="$PATH" HOME="$tmp/home" KV_DTYPE=fp8 SHARED_KV=1 TF_INKLING2_PERF_FP8_PAGES=1 DRAFTER=hybrid bash -eu -c '
   source "$1"
   [[ "$TF_INKLING2_SHARED_KV" == 1 && "$TF_INKLING2_PERF_FP8_PAGES" == 1 && "$TF_INKLING2_DRAFT_PAGES" == 1 ]]
-  [[ "$IMAGE" == *-p70-v3 ]]
+  [[ "$IMAGE" == *-p71-v3 ]]
 ' _ "$cfg"
 if env -i PATH="$PATH" HOME="$tmp/home" TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS=8 bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
   echo 'Invalid wide TC threshold incorrectly accepted' >&2; exit 1
@@ -184,3 +184,20 @@ fi
 out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-campaign.sh" long --plan)
 [[ "$out" == *"pads=128000"* && "$out" == *"streams=1,2"* ]]
 echo "PASS: combined FCFS pricing, trace depths, long-context campaign"
+
+out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" v3-fp8-fcfs-compact-scales --plan)
+[[ "$out" == *"compact_scales=1 shadow_bv=0"* && "$out" == *"prefill=fcfs/4096"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" PERF_MOE_V3_MIN_POS=16384 bash "$root/scripts/perf-run.sh" v3-fp8-fcfs-context-moe --plan)
+[[ "$out" == *"moe_v3_min_pos=16384"* && "$out" == *"compact_scales=0"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" v3-fp8-fcfs-bv-shadow --plan)
+[[ "$out" == *"Drafter=hybrid top_k=20"* && "$out" == *"shadow_bv=1"* && "$out" == *"TF_INKLING2_DFLASH2_BV_STATS"* ]]
+if env -i PATH="$PATH" HOME="$tmp/home" DRAFTER=hybrid TF_INKLING2_PERF_COMPACT_SCALES=1 bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
+  echo "compact scales accepted without leased FP8 pages" >&2; exit 1
+fi
+if env -i PATH="$PATH" HOME="$tmp/home" DRAFTER=hybrid TOP_K=20 TF_INKLING2_DFLASH2_BV=1 TF_INKLING2_DFLASH2_BV_STATS=1 TF_INKLING2_PERF_HYBRID_BV_SHADOW=1 bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
+  echo "active hybrid BV accepted" >&2; exit 1
+fi
+if env -i PATH="$PATH" HOME="$tmp/home" TF_INKLING2_PERF_MOE_V3_MIN_POS=8192 bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
+  echo "context MoE accepted without v2/v3 kernels" >&2; exit 1
+fi
+echo "PASS: p71 compact scale, BV shadow, context MoE plan and fail-closed guards"

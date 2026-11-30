@@ -23,6 +23,9 @@ V3_FLAGS=(
   TF_INKLING2_GLUE_CHECK
   TF_QMMF_BN64_NAT_E4M3
   TF_CK8_3STAGE
+  TF_INKLING2_PERF_COMPACT_SCALES
+  TF_INKLING2_PERF_SCALE_TRACE
+  TF_INKLING2_PERF_HYBRID_BV_SHADOW
 )
 v3_defaults() {
   local key value
@@ -31,10 +34,12 @@ v3_defaults() {
     [[ "$value" =~ ^[01]$ ]] || { echo "$key must be 0 or 1" >&2; return 1; }
     export "$key=$value"
   done
+  export TF_INKLING2_PERF_MOE_V3_MIN_POS="${TF_INKLING2_PERF_MOE_V3_MIN_POS:-0}"
 }
 v3_reset() {
   local key
   for key in "${V3_FLAGS[@]}"; do export "$key=0"; done
+  export TF_INKLING2_PERF_MOE_V3_MIN_POS=0
 }
 v3_enable_prefill() {
   export TF_INKLING2_PROMPT_ATTN_V2=1
@@ -55,7 +60,7 @@ v3_enable_decode() {
 v3_validate() {
   # BV's stopping rule and new DFlash2 hold prices have not been qualified
   # with hybrid's per-child adaptive allocation. Do not silently combine them.
-  if [[ "$TF_INKLING2_DFLASH2_VCAP" == 1 || "$TF_INKLING2_DFLASH2_BV" == 1 || "$TF_INKLING2_DFLASH2_BV_FULL" == 1 || "$TF_INKLING2_DFLASH2_BV_STATS" == 1 || "$TF_INKLING2_DFLASH2_PRICING_V2" == 1 ]]; then
+  if [[ "$TF_INKLING2_DFLASH2_VCAP" == 1 || "$TF_INKLING2_DFLASH2_BV" == 1 || "$TF_INKLING2_DFLASH2_BV_FULL" == 1 || ( "$TF_INKLING2_DFLASH2_BV_STATS" == 1 && "$TF_INKLING2_PERF_HYBRID_BV_SHADOW" != 1 ) || "$TF_INKLING2_DFLASH2_PRICING_V2" == 1 ]]; then
     [[ "$DRAFTER" == dflash2 && "$DRAFTS" == 1 && "${TF_INKLING2_PERF_ADAPTIVE:-0}" == 0 ]] || { echo "v3 VCAP/BV/retimed pricing require standalone DFlash2 (no hybrid adaptive)" >&2; return 1; }
   fi
   if [[ "$TF_INKLING2_DFLASH2_BV" == 1 ]]; then
@@ -84,6 +89,27 @@ v3_validate() {
   fi
   if [[ "$TF_INKLING2_HEAD_BF16X_CHECK" == 1 && "$TF_INKLING2_HEAD_BF16X" != 1 ]]; then
     echo "v3 bf16x check requires bf16x head" >&2; return 1
+  fi
+  if [[ "$TF_INKLING2_PERF_COMPACT_SCALES" == 1 ]]; then
+    [[ "$KV_DTYPE" == fp8 && "$SHARED_KV" == 1 && "${TF_INKLING2_PERF_FP8_PAGES:-0}" == 1 ]] || { echo "compact scales require shared FP8 code pages" >&2; return 1; }
+  fi
+  if [[ "$TF_INKLING2_PERF_SCALE_TRACE" == 1 && "$TF_INKLING2_PERF_COMPACT_SCALES" != 1 ]]; then
+    echo "scale trace requires compact scales" >&2; return 1
+  fi
+  if [[ "$TF_INKLING2_PERF_HYBRID_BV_SHADOW" == 1 ]]; then
+    [[ "$DRAFTER" == hybrid && "$DRAFTS" == 1 &&
+       "$TF_INKLING2_DFLASH2_BV_STATS" == 1 && "$TF_INKLING2_DFLASH2_BV" == 0 &&
+       "$TF_INKLING2_DFLASH2_BV_FULL" == 0 && "$TF_INKLING2_DFLASH2_VCAP" == 0 &&
+       "$TF_INKLING2_DFLASH2_PRICING_V2" == 0 && "${TF_INKLING2_PERF_ADAPTIVE:-0}" == 0 &&
+       "${TF_INKLING2_COPY_DRAFTS:-0}" == 0 && "${TF_INKLING2_DRAFT_KEYED:-1}" == 1 &&
+       "$TOP_K" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]] || {
+      echo "hybrid BV shadow needs keyed hybrid drafts, sparse top-k 1..64, stats only, no VCAP/adaptive/copy drafts" >&2; return 1; }
+  fi
+  if [[ ! "$TF_INKLING2_PERF_MOE_V3_MIN_POS" =~ ^(0|[1-9][0-9]{0,6})$ ]]; then
+    echo "MoE V3 context threshold must be an integer 0..9999999" >&2; return 1
+  fi
+  if [[ "$TF_INKLING2_PERF_MOE_V3_MIN_POS" != 0 ]]; then
+    [[ "$TF_INKLING2_PROMPT_MOE_V2" == 1 && "$TF_INKLING2_PROMPT_MOE_V3" == 1 && "$TF_INKLING2_PROMPT_MOE_V2_MODE" == 0 ]] || { echo "contextual MoE V3 requires the 128-pair v2/v3 form" >&2; return 1; }
   fi
   return 0
 }
