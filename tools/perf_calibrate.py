@@ -21,12 +21,12 @@ def bucket(pos):
     return next((b for b in BOUNDS if pos<=b),None)
 
 def parse(text,min_samples=8,discard=2,verify_streams=None,max_pos=None):
-    verify=defaultdict(list);hold=defaultdict(list);context=defaultdict(list);graph=[];policy=defaultdict(lambda: {"calls":0,"selected":0,"covered":0,"selected_outside_anchors":0})
+    verify=defaultdict(list);hold=defaultdict(list);hold_context=defaultdict(list);context=defaultdict(list);graph=[];policy=defaultdict(lambda: {"calls":0,"selected":0,"covered":0,"selected_outside_anchors":0})
     for line in text.splitlines():
         m=VERIFY.search(line)
         if m:
             rows,streams=map(int,m.groups()[:2]);ms=float(m[3])
-            if 1<=streams<=rows<=64 and 0<ms<10000 and (verify_streams is None or streams==verify_streams):
+            if max_pos is None and 1<=streams<=rows<=64 and 0<ms<10000 and (verify_streams is None or streams==verify_streams):
                 verify[rows].append(ms)
         m=CONTEXT.search(line)
         if m:
@@ -41,6 +41,8 @@ def parse(text,min_samples=8,discard=2,verify_streams=None,max_pos=None):
             name=m[1];streams,depth,lo,hi=map(int,m.groups()[1:5]);ms=float(m[6])
             if 1<=streams<=16 and 1<=depth<=7 and 0<ms<10000 and lo<=hi and (max_pos is None or hi<=max_pos):
                 hold[(name,streams,depth)].append(ms)
+                if bucket(hi) is not None and bucket(lo)==bucket(hi):
+                    hold_context[(name,streams,depth,bucket(hi))].append(ms)
         m=POLICY.search(line)
         if m:
             streams,lo,hi=map(int,m.groups()[:3])
@@ -65,6 +67,7 @@ def parse(text,min_samples=8,discard=2,verify_streams=None,max_pos=None):
                 "p95_ms":B.percentile(values,.95) if len(values)>=min_samples else None}
     v=[{"rows":w,**stats(x)} for w,x in sorted(verify.items())]
     h=[{"drafter":name,"streams":s,"depth":d,**stats(x)} for (name,s,d),x in sorted(hold.items())]
+    hold_contextual=[{"drafter":name,"streams":s,"depth":d,"upper":u,**stats(x)} for (name,s,d,u),x in sorted(hold_context.items())]
     contextual=[{"streams":s,"upper":u,"sampled":mode,"rows":w,**stats(x)}
                 for (s,u,mode,w),x in sorted(context.items())]
     supported=defaultdict(list)
@@ -93,7 +96,7 @@ def parse(text,min_samples=8,discard=2,verify_streams=None,max_pos=None):
         # Insufficient observations retain the built-in whole child curve.
         if len({x["streams"] for x in selected})>=2:
             env[key]=",".join(f"{x['streams']}:{x['depth']}:{x['median_ms']:.4f}" for x in selected)
-    return {"verify":v,"holds":h,"contextual_verify":contextual,"context_coverage":coverage,"context_policy":policy_rows,"graphs":graph,"env_candidates":env,
+    return {"verify":v,"holds":h,"contextual_holds":hold_contextual,"contextual_verify":contextual,"context_coverage":coverage,"context_policy":policy_rows,"graphs":graph,"env_candidates":env,
             "criteria":{"min_samples":min_samples,"discard_per_bucket":discard,"verify_streams":verify_streams,"max_hold_position":max_pos},
             "caveats":["Synchronized diagnostic timings are not end-to-end benchmark TPS.",
                        "Verification widths aggregate observed contexts; use a dedicated workload per calibration.",

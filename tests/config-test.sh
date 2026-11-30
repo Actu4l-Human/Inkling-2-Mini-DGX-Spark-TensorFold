@@ -166,3 +166,21 @@ if env -i PATH="$PATH" HOME="$tmp/home" TENSORFOLD_PREFILL_POLICY=invalid bash -
 fi
 rm -f .env
 echo "PASS: stock prefill sentinel normalized after .env, FCFS preserved, invalid policy rejected"
+
+# Combined profiles and calibration probes (no Docker interaction in plan).
+for profile in v3-fp8-fcfs-shared-costs v3-fp8-fcfs-adaptive; do
+  out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" "$profile" --plan)
+  [[ "$out" == *"prefill=fcfs/4096"* && "$out" == *"Pricing shared=1"* && "$out" == *"KV=fp8"* ]]
+done
+[[ "$out" == *"adaptive=1"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" PERF_CAL_DEPTH=3 bash "$root/scripts/perf-run.sh" trace-v3-fcfs-depth --plan)
+[[ "$out" == *"Depth cap=3"* && "$out" == *"diagnostic=1"* && "$out" == *"tokens=512 budget=128"* ]]
+if env -i PATH="$PATH" HOME="$tmp/home" PERF_CAL_DEPTH=8 bash "$root/scripts/perf-run.sh" trace-v3-fcfs-depth --plan >/dev/null 2>&1; then
+  echo "Invalid depth cap accepted" >&2; exit 1
+fi
+if env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" v3-fp8-fcfs-adaptive-covered --plan >/dev/null 2>&1; then
+  echo "Missing calibration accepted" >&2; exit 1
+fi
+out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-campaign.sh" long --plan)
+[[ "$out" == *"pads=128000"* && "$out" == *"streams=1,2"* ]]
+echo "PASS: combined FCFS pricing, trace depths, long-context campaign"

@@ -8,6 +8,7 @@ import perf_report as R
 import perf_calibrate as C
 import perf_kv_geometry as K
 import perf_kernels as G
+import perf_v3_calibrate as V
 
 class PerfTest(unittest.TestCase):
     def test_depth_counts(self):
@@ -86,6 +87,27 @@ class PerfTest(unittest.TestCase):
         self.assertEqual(len(rows),2)
         self.assertEqual(rows[0]["selected_outside_anchors"],1)
         self.assertEqual(rows[1]["selected"],0)
+
+    def test_commit_efficiency(self):
+        r=R.committed_efficiency([{"completion_tokens":12,"rounds":3,"drafted":10,"accepted":7,"gpu_seconds":2.4},
+                                 {"completion_tokens":5,"rounds":None,"drafted":2,"accepted":1}])
+        self.assertEqual(r["efficiency_requests"],1)
+        self.assertEqual(r["committed_tokens_per_reported_round"],4)
+        self.assertEqual(r["rejected_per_committed_token"],.25)
+        self.assertAlmostEqual(r["gpu_seconds_per_reported_token"],.2)
+        self.assertIsNone(R.committed_efficiency([])["committed_tokens_per_reported_round"])
+
+    def test_calibration_identity_controls(self):
+        e={"TF_INKLING2_PROMPT_ATTN_FA2":"1","TF_INKLING2_PERF_TRACE":"1",
+           "TENSORFOLD_PREFILL_POLICY":"fcfs","TENSORFOLD_PREFILL_TOKENS":"4096","TENSORFOLD_API_KEY":"secret"}
+        self.assertEqual(V.signature(e),{"TF_INKLING2_PROMPT_ATTN_FA2":"1","TENSORFOLD_PREFILL_POLICY":"fcfs","TENSORFOLD_PREFILL_TOKENS":"4096"})
+        self.assertNotEqual(V.signature(e),V.signature(dict(e,TENSORFOLD_PREFILL_TOKENS="2048")))
+        key="TF_INKLING2_PERF_CONTEXT_MS"
+        self.assertEqual(V.candidate_values({"env_candidates":{key:"8:16384:1:40:140.0000"}},"context"),{key:"8:16384:1:40:140.0000"})
+        with self.assertRaises(ValueError):
+            V.candidate_values({"env_candidates":{key:"8:16384:1:40:140;echo hi"}},"context")
+        with self.assertRaises(ValueError):
+            V.candidate_values({"env_candidates":{}},"holds")
 
     def test_phase_label(self):
         text="inkperf kprof phase=verify\n[kprof] 10 launches, 1.0 ms in kernels\n[kprof] 1.0 ms 100.0% 10 calls 100.00 us/call target"

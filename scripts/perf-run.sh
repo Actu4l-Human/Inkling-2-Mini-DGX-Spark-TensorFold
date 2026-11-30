@@ -38,7 +38,7 @@ v3_reset
 case "$profile" in
   baseline) ;;
   p51-compat) export KV_DTYPE=fp8 TF_INKLING2_PERF_FP8_PAGES=1 ;;
-  v3-prefill|v3-decode|v3-bf16x|v3-hotvocab|v3-fp8-hybrid|v3-fp8-fcfs|v3-fp8-shared-costs|v3-fp8-adaptive|v3-full)
+  v3-prefill|v3-decode|v3-bf16x|v3-hotvocab|v3-fp8-hybrid|v3-fp8-fcfs|v3-fp8-fcfs-shared-costs|v3-fp8-fcfs-adaptive|v3-fp8-fcfs-adaptive-covered|v3-fp8-fcfs-adaptive-calibrated|v3-fp8-fcfs-depth|trace-v3-fcfs|trace-v3-fcfs-adaptive|trace-v3-fcfs-depth|v3-fp8-shared-costs|v3-fp8-adaptive|v3-full)
     export KV_DTYPE=fp8 TF_INKLING2_PERF_FP8_PAGES=1
     case "$profile" in
       v3-prefill) v3_enable_prefill ;;
@@ -51,12 +51,26 @@ case "$profile" in
         if [[ "$profile" == v3-full ]]; then
           export TF_INKLING2_HEAD_BF16X=1 TF_INKLING2_DFLASH2_HOTVOCAB=1
         fi
-        if [[ "$profile" == v3-fp8-fcfs ]]; then
+        if [[ "$profile" == v3-fp8-fcfs* || "$profile" == trace-v3-fcfs* ]]; then
           export TENSORFOLD_PREFILL_POLICY=fcfs TENSORFOLD_PREFILL_TOKENS="${PERF_PREFILL_TOKENS:-4096}"
           [[ "$TENSORFOLD_PREFILL_TOKENS" =~ ^(512|1024|2048|4096|8192)$ ]] || { echo "invalid v3 FCFS chunk size" >&2; exit 2; }
         fi
-        if [[ "$profile" == v3-fp8-shared-costs || "$profile" == v3-fp8-adaptive ]]; then export TF_INKLING2_SHARED_COSTS=1; fi
-        if [[ "$profile" == v3-fp8-adaptive ]]; then export TF_INKLING2_PERF_ADAPTIVE=1; fi ;;
+        case "$profile" in
+          v3-fp8-shared-costs|v3-fp8-adaptive|v3-fp8-fcfs-shared-costs|v3-fp8-fcfs-adaptive*|v3-fp8-fcfs-depth|trace-v3-fcfs*) export TF_INKLING2_SHARED_COSTS=1 ;;
+        esac
+        case "$profile" in
+          v3-fp8-adaptive|v3-fp8-fcfs-adaptive*|trace-v3-fcfs-adaptive) export TF_INKLING2_PERF_ADAPTIVE=1 ;;
+        esac
+        case "$profile" in
+          trace-v3-fcfs*) export TF_INKLING2_PERF_TRACE=1 TF_INKLING2_VERIFY_TRACE=1 TF_SHARED_PRICE_LOG=1 ;;
+        esac
+        case "$profile" in
+          v3-fp8-fcfs-depth|trace-v3-fcfs-depth)
+            : "${PERF_CAL_DEPTH:?Set PERF_CAL_DEPTH (0=uncapped or 1..7)}"
+            [[ "$PERF_CAL_DEPTH" =~ ^[0-7]$ ]] || { echo "PERF_CAL_DEPTH must be 0..7" >&2; exit 2; }
+            export TF_INKLING2_PERF_SHARED_DEPTH="$PERF_CAL_DEPTH" ;;
+        esac ;;
+
     esac ;;
   v3-dflash-base|v3-dflash-vcap|v3-dflash-bv|v3-dflash-bv-full|v3-dflash-pricing|v3-fp8-expand-fixed)
     export CONTEXT=32768 DRAFTER=dflash2 KV_DTYPE=fp8 SHARED_KV=0 TF_INKLING2_DRAFT_PAGES=0
@@ -132,6 +146,35 @@ case "$profile" in
   *) echo "Unknown profile: $profile" >&2; exit 2 ;;
 esac
 v3_validate || exit 2
+# Calibrated profiles accept only a reviewed, provenance-bound JSON report.
+# Never source a candidate env file or execute strings extracted from JSON.
+case "$profile" in
+  v3-fp8-fcfs-adaptive-covered|v3-fp8-fcfs-adaptive-calibrated)
+    : "${PERF_CALIBRATION_JSON:?Set PERF_CALIBRATION_JSON from tools/perf_v3_calibrate.py fit}"
+    _cal_mode=context
+    [[ "$profile" != *calibrated ]] || _cal_mode=holds
+    # Resolve defaults and dotenv exactly as start.sh does. For execution the
+    # currently installed image must also match the trace image, not merely its tag.
+    _cal_values=$(
+      source ./scripts/config.sh
+      _cal_args=()
+      if [[ "$execute" == --execute ]]; then
+        _image_id=$(docker image inspect -f '{{.Id}}' "$IMAGE") || exit 1
+        _cal_args+=(--image-id "$_image_id")
+      fi
+      python3 tools/perf_v3_calibrate.py load "$PERF_CALIBRATION_JSON" --mode "$_cal_mode" --patch-hash "$(image_hash)" --revision "$HF_REVISION" "${_cal_args[@]}"
+    ) || { echo "Calibration provenance/coverage check failed" >&2; exit 2; }
+    while IFS='=' read -r key value; do
+      case "$key" in
+        TF_INKLING2_PERF_CONTEXT_MS|TF_INKLING2_PERF_DFLASH_HOLD_MS|TF_INKLING2_PERF_DSPARK_HOLD_MS) export "$key=$value" ;;
+        *) echo "Unexpected calibration key" >&2; exit 2 ;;
+      esac
+    done <<< "$_cal_values"
+    if [[ "$_cal_mode" == context ]]; then
+      export TF_INKLING2_PERF_CONTEXT_STRICT=1
+    fi
+    unset _cal_values _cal_mode key value ;;
+esac
 # TF_INKLING2_VERIFY_TRACE historically tests the leading byte, but the
 # kernel and draft profilers may test presence, not value. Do not pass off keys.
 [[ "$TF_INKLING2_VERIFY_TRACE" == 1 ]] || unset TF_INKLING2_VERIFY_TRACE
@@ -153,6 +196,7 @@ case "$workload" in code|prose) ;; *) echo "Invalid PERF_WORKLOAD" >&2; exit 2 ;
 [[ "$seed" =~ ^[0-9]+$ ]] || { echo "Invalid PERF_SEED" >&2; exit 2; }
 echo "Profile=$profile  container=$CONTAINER_NAME  image=$IMAGE  endpoint=$API_URL"
 echo "Drafter=$DRAFTER top_k=$TOP_K"
+echo "Depth cap=$TF_INKLING2_PERF_SHARED_DEPTH calibration=${PERF_CALIBRATION_JSON:-none}"
 v3_print
 echo "Workload streams=$streams pads=$pads reps=$reps tokens=$tokens budget=$budget cache=$cache_mode effort=$effort seed=$seed workload=$workload"
 echo "Context=$CONTEXT KV=$KV_DTYPE shared=$SHARED_KV NVTC=$TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS MXTC=$TF_INKLING2_PERF_MXFP8_TC_MIN_ROWS fused=$TF_INKLING2_PERF_MOE_CONV_FUSED phase=${TF_KPROF_PHASE:-none}"
@@ -175,6 +219,8 @@ mkdir -p "$(dirname "$out")"
   env | LC_ALL=C sort | grep -E '^(PERF_PROFILE|MODEL_VARIANT|HF_REVISION|CONTEXT|PARALLEL|MAX_TOKENS|DRAFTER|KV_DTYPE|SHARED_KV|PROMPT_CACHE_GIB|TF_INKLING2_[A-Z0-9_]+|TF_KPROF(_[A-Z0-9_]+)?|TF_SHARED_PRICE_LOG|TENSORFOLD_PREFILL_[A-Z0-9_]+|TF_QMMF_[A-Z0-9_]+|TF_CK8_[A-Z0-9_]+|TOP_K|NATIVE_FP_DECODE)='
 } > "$out.profile"
 docker logs "$CONTAINER_NAME" > "$out.startup.log" 2>&1
+# Record effective settings from the actual container, not only requested shell exports.
+python3 tools/perf_v3_calibrate.py capture --container "$CONTAINER_NAME" --profile "$profile" --output "$out.settings.json"
 set +e
 python3 tools/bench_agents.py --streams "$streams" --pad "$pads" --reps "$reps" \
   --tokens "$tokens" --thinking-budget "$budget" --effort "$effort" --seed "$seed" \

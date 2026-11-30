@@ -36,6 +36,25 @@ def depth_metrics(rows):
             "depths":[{"depth":i+1,"offered":x,"accepted":y,"acceptance":y/x if x else None}
                       for i,(x,y) in enumerate(zip(offered,accepted))]}
 
+def committed_efficiency(rows):
+    valid=[r for r in rows if type(r.get("completion_tokens")) is int and r["completion_tokens"]>=0
+           and type(r.get("rounds")) is int and r["rounds"]>0
+           and type(r.get("drafted")) is int and type(r.get("accepted")) is int
+           and 0<=r["accepted"]<=r["drafted"]]
+    tokens=sum(r["completion_tokens"] for r in valid)
+    rounds=sum(r["rounds"] for r in valid)
+    drafts=sum(r["drafted"] for r in valid)
+    accepted=sum(r["accepted"] for r in valid)
+    gpu=[r for r in valid if numeric(r.get("gpu_seconds")) and r["gpu_seconds"]>0]
+    gpu_seconds=sum(r["gpu_seconds"] for r in gpu)
+    gpu_tokens=sum(r["completion_tokens"] for r in gpu)
+    return {"efficiency_requests":len(valid), "committed_tokens_per_reported_round":tokens/rounds if rounds else None,
+            "proposed_per_committed_token":drafts/tokens if tokens else None,
+            "rejected_per_committed_token":(drafts-accepted)/tokens if tokens else None,
+            "accepted_per_reported_round":accepted/rounds if rounds else None,
+            "gpu_seconds_per_reported_token":gpu_seconds/gpu_tokens if gpu_tokens else None,
+            "gpu_efficiency_requests":len(gpu)}
+
 def extract(report):
     node=report.get("checks",{}).get("agent_throughput",report)
     config=node.get("config",report.get("config",{}))
@@ -71,7 +90,7 @@ def extract(report):
                     "prefill_median_s":median(r.get("prefill_s") for r in rows),
                     "ttft_median_s":cell.get("median_ttft_s"),"ttft_p95_s":B.percentile(ttfts,.95),
                     "cache_ratio":cell.get("median_cache_ratio"),
-                    **depth_metrics(rows),"rows":rows}
+                    **depth_metrics(rows),**committed_efficiency(rows),"rows":rows}
     return config,cells
 
 def changed(old,new):
@@ -112,6 +131,8 @@ def compare(before,after,cache_tolerance=.05):
                             "completion_tokens_median_pct":changed(a["completion_tokens_median"],b["completion_tokens_median"]),
                             "reasoning_tokens_median_pct":changed(a["reasoning_tokens_median"],b["reasoning_tokens_median"]),
                             "ttft_p95_pct":changed(a["ttft_p95_s"],b["ttft_p95_s"]),
+                            "committed_per_round_pct":changed(a["committed_tokens_per_reported_round"],b["committed_tokens_per_reported_round"]),
+                            "rejected_per_token_pct":changed(a["rejected_per_committed_token"],b["rejected_per_committed_token"]),
                             "batch_wall_pct":changed(a["batch_wall_median_s"],b["batch_wall_median_s"])})
     return {"workload_differences":diffs,"missing_cells":[list(x) for x in aa.keys()-bb.keys()],
             "new_cells":[list(x) for x in bb.keys()-aa.keys()],"comparisons":comparisons,
