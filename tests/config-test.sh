@@ -73,7 +73,7 @@ fi
 env -i PATH="$PATH" HOME="$tmp/home" KV_DTYPE=fp8 SHARED_KV=1 TF_INKLING2_PERF_FP8_PAGES=1 DRAFTER=hybrid bash -eu -c '
   source "$1"
   [[ "$TF_INKLING2_SHARED_KV" == 1 && "$TF_INKLING2_PERF_FP8_PAGES" == 1 && "$TF_INKLING2_DRAFT_PAGES" == 1 ]]
-  [[ "$IMAGE" == *-p71-v3 ]]
+  [[ "$IMAGE" == *-p72-v3 ]]
 ' _ "$cfg"
 if env -i PATH="$PATH" HOME="$tmp/home" TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS=8 bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
   echo 'Invalid wide TC threshold incorrectly accepted' >&2; exit 1
@@ -201,3 +201,28 @@ if env -i PATH="$PATH" HOME="$tmp/home" TF_INKLING2_PERF_MOE_V3_MIN_POS=8192 bas
   echo "context MoE accepted without v2/v3 kernels" >&2; exit 1
 fi
 echo "PASS: p71 compact scale, BV shadow, context MoE plan and fail-closed guards"
+
+# The old profiles must clear inherited p72 controls. The new arms isolate
+# head compaction, batched absorb and persistent verification.
+out=$(env -i PATH="$PATH" HOME="$tmp/home" TF_INKLING2_PERF_DSPARK_HEAD_COMPACT=1 TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS=384 bash "$root/scripts/perf-run.sh" p72-ref --plan)
+[[ "$out" == *"P72: head_compact=0 skip_inactive=0 absorb_batch=0 verify_v3_min=0 persistent_ctas=0"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" p72-dspark-absorb --plan)
+[[ "$out" == *"head_compact=0 skip_inactive=0 absorb_batch=1 verify_v3_min=0"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-run.sh" p72-200 --plan)
+[[ "$out" == *"head_compact=1 skip_inactive=1 absorb_batch=1 verify_v3_min=32 persistent_ctas=384"* && "$out" == *"Pricing shared=1 adaptive=0"* ]]
+out=$(env -i PATH="$PATH" HOME="$tmp/home" PERF_VERIFY_MOE_MIN_ROWS=24 PERF_VERIFY_MOE_CTAS=192 bash "$root/scripts/perf-run.sh" p72-persistent --plan)
+[[ "$out" == *"verify_v3_min=24 persistent_ctas=192"* ]]
+if env -i PATH="$PATH" HOME="$tmp/home" PERF_VERIFY_MOE_CTAS=8 bash "$root/scripts/perf-run.sh" p72-200 --plan >/dev/null 2>&1; then
+  echo "invalid p72 CTA cap accepted" >&2; exit 1
+fi
+if env -i PATH="$PATH" HOME="$tmp/home" PERF_VERIFY_MOE_MIN_ROWS=12 bash "$root/scripts/perf-run.sh" p72-200 --plan >/dev/null 2>&1; then
+  echo "invalid p72 row threshold accepted" >&2; exit 1
+fi
+if env -i PATH="$PATH" HOME="$tmp/home" TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS=384 bash -eu -c 'source "$1"' _ "$cfg" 2>/dev/null; then
+  echo "persistent verify without V3 accepted" >&2; exit 1
+fi
+out=$(env -i PATH="$PATH" HOME="$tmp/home" bash "$root/scripts/perf-200.sh" confirm --plan p72-dspark)
+[[ "$out" == *"streams=8 pads=12000 reps=3 tokens=8192 budget=1024"* ]]
+[[ "$(grep -c '^Profile=p72-ref ' <<< "$out")" == 2 && "$(grep -c '^Profile=p72-dspark ' <<< "$out")" == 2 ]]
+python3 "$root/tests/perf-goal-test.py"
+echo "PASS: p72 opt-in controls, target campaign and sustained-throughput gate"

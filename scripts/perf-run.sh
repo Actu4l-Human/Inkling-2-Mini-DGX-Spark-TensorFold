@@ -6,7 +6,7 @@ profile="${1:-baseline}"
 execute="${2:---plan}"
 [[ $# -le 2 && ( "$execute" == --plan || "$execute" == --execute ) ]] || { echo "Usage: $0 PROFILE [--plan|--execute]" >&2; exit 2; }
 export PERF_PROFILE="$profile"
-export IMAGE=tensorfold-inkling2-perf:c4-dc2ca8a-p71-v3 CONTAINER_NAME=inkling2-mini-perf
+export IMAGE=tensorfold-inkling2-perf:c4-dc2ca8a-p72-v3 CONTAINER_NAME=inkling2-mini-perf
 export STATE_DIR="${PERF_STATE_DIR:-$HOME/.local/state/inkling2-mini-perf}"
 export HOST=127.0.0.1 PORT="${PERF_PORT:-8889}"
 export MODEL_VARIANT=unbound HF_REVISION=14d5c3e1ced6140d2f150feb74e4c60f65be7bf5 MODEL_FETCH=0 DRAFTER_FETCH=0
@@ -83,6 +83,48 @@ case "$profile" in
             export TF_INKLING2_PERF_SHARED_DEPTH="$PERF_CAL_DEPTH" ;;
         esac ;;
 
+    esac ;;
+  p72-ref|p72-dspark-head|p72-dspark-absorb|p72-dspark|p72-wide-v3|p72-persistent|p72-lru|p72-pair|p72-fused|p72-bf16x|p72-200|p72-200-plus|p72-200-adaptive|p72-200-covered|p72-200-calibrated|trace-v3-fcfs-p72|kprof-p72-ref-verify|kprof-p72-ref-hold|kprof-p72-ref-absorb|kprof-p72-verify|kprof-p72-hold|kprof-p72-absorb)
+    export KV_DTYPE=fp8 TF_INKLING2_PERF_FP8_PAGES=1 TF_INKLING2_SHARED_COSTS=1
+    export TENSORFOLD_PREFILL_POLICY=fcfs TENSORFOLD_PREFILL_TOKENS="${PERF_PREFILL_TOKENS:-4096}"
+    [[ "$TENSORFOLD_PREFILL_TOKENS" =~ ^(512|1024|2048|4096|8192)$ ]] || { echo "invalid p72 FCFS chunk size" >&2; exit 2; }
+    v3_enable_prefill
+    v3_enable_decode
+    case "$profile" in
+      p72-dspark-head|p72-dspark|p72-200*|trace-v3-fcfs-p72|kprof-p72-verify|kprof-p72-hold|kprof-p72-absorb)
+        export TF_INKLING2_PERF_DSPARK_HEAD_COMPACT=1 TF_INKLING2_PERF_DSPARK_SKIP_INACTIVE=1 ;;
+    esac
+    case "$profile" in
+      p72-dspark-absorb|p72-dspark|p72-200*|trace-v3-fcfs-p72|kprof-p72-verify|kprof-p72-hold|kprof-p72-absorb)
+        export TF_INKLING2_PERF_DSPARK_ABSORB_BATCH=1 ;;
+    esac
+    case "$profile" in
+      p72-wide-v3|p72-persistent|p72-200*|trace-v3-fcfs-p72|kprof-p72-verify|kprof-p72-hold|kprof-p72-absorb)
+        export TF_INKLING2_PERF_VERIFY_MOE_V3_MIN_ROWS="${PERF_VERIFY_MOE_MIN_ROWS:-32}"
+        [[ "$TF_INKLING2_PERF_VERIFY_MOE_V3_MIN_ROWS" =~ ^(1[6-9]|[2-5][0-9]|6[0-4])$ ]] || { echo "invalid p72 verify V3 threshold" >&2; exit 2; } ;;
+    esac
+    case "$profile" in
+      p72-persistent|p72-200*|trace-v3-fcfs-p72|kprof-p72-verify|kprof-p72-hold|kprof-p72-absorb)
+        export TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS="${PERF_VERIFY_MOE_CTAS:-384}" ;;
+    esac
+    case "$profile" in
+      p72-lru) export TF_INKLING2_PERF_GRAPH_LRU=1 ;;
+      p72-pair) export TF_INKLING2_PERF_FP8_ATTN_PAIR=1 ;;
+      p72-fused) export TF_INKLING2_PERF_MOE_CONV_FUSED=1 ;;
+      p72-bf16x) export TF_INKLING2_HEAD_BF16X=1 ;;
+      p72-200-plus) export TF_INKLING2_PERF_GRAPH_LRU=1 TF_INKLING2_PERF_FP8_ATTN_PAIR=1 TF_INKLING2_PERF_MOE_CONV_FUSED=1 ;;
+      p72-200-adaptive|p72-200-covered|p72-200-calibrated) export TF_INKLING2_PERF_ADAPTIVE=1 ;;
+      trace-v3-fcfs-p72)
+        export TF_INKLING2_PERF_TRACE=1 TF_INKLING2_VERIFY_TRACE=1 TF_SHARED_PRICE_LOG=1
+        export TF_INKLING2_PERF_SHARED_DEPTH="${PERF_CAL_DEPTH:-0}"
+        [[ "$TF_INKLING2_PERF_SHARED_DEPTH" =~ ^[0-7]$ ]] || { echo "invalid p72 depth cap" >&2; exit 2; } ;;
+      kprof-p72-*)
+        export TF_KPROF=1 TF_KPROF_EVERY="${PERF_KPROF_EVERY:-10000}" TF_INKLING2_GRAPHS=0 TF_INKLING2_WIDE_GRAPHS=0
+        case "$profile" in
+          *-verify) export TF_KPROF_PHASE=verify ;;
+          *-hold) export TF_KPROF_PHASE=draft_hold ;;
+          *-absorb) export TF_KPROF_PHASE=draft_absorb ;;
+        esac ;;
     esac ;;
   v3-dflash-base|v3-dflash-vcap|v3-dflash-bv|v3-dflash-bv-full|v3-dflash-pricing|v3-fp8-expand-fixed)
     export CONTEXT=32768 DRAFTER=dflash2 KV_DTYPE=fp8 SHARED_KV=0 TF_INKLING2_DRAFT_PAGES=0
@@ -161,7 +203,7 @@ v3_validate || exit 2
 # Calibrated profiles accept only a reviewed, provenance-bound JSON report.
 # Never source a candidate env file or execute strings extracted from JSON.
 case "$profile" in
-  v3-fp8-fcfs-adaptive-covered|v3-fp8-fcfs-adaptive-calibrated)
+  v3-fp8-fcfs-adaptive-covered|v3-fp8-fcfs-adaptive-calibrated|p72-200-covered|p72-200-calibrated)
     : "${PERF_CALIBRATION_JSON:?Set PERF_CALIBRATION_JSON from tools/perf_v3_calibrate.py fit}"
     _cal_mode=context
     [[ "$profile" != *calibrated ]] || _cal_mode=holds
@@ -211,6 +253,7 @@ echo "Drafter=$DRAFTER top_k=$TOP_K"
 echo "Depth cap=$TF_INKLING2_PERF_SHARED_DEPTH calibration=${PERF_CALIBRATION_JSON:-none}"
 echo "P2: compact_scales=$TF_INKLING2_PERF_COMPACT_SCALES shadow_bv=$TF_INKLING2_PERF_HYBRID_BV_SHADOW moe_v3_min_pos=$TF_INKLING2_PERF_MOE_V3_MIN_POS"
 v3_print
+echo "P72: head_compact=$TF_INKLING2_PERF_DSPARK_HEAD_COMPACT skip_inactive=$TF_INKLING2_PERF_DSPARK_SKIP_INACTIVE absorb_batch=$TF_INKLING2_PERF_DSPARK_ABSORB_BATCH verify_v3_min=$TF_INKLING2_PERF_VERIFY_MOE_V3_MIN_ROWS persistent_ctas=$TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS"
 echo "Workload streams=$streams pads=$pads reps=$reps tokens=$tokens budget=$budget cache=$cache_mode effort=$effort seed=$seed workload=$workload"
 echo "Context=$CONTEXT KV=$KV_DTYPE shared=$SHARED_KV NVTC=$TF_INKLING2_PERF_NVFP4_TC_MIN_ROWS MXTC=$TF_INKLING2_PERF_MXFP8_TC_MIN_ROWS fused=$TF_INKLING2_PERF_MOE_CONV_FUSED phase=${TF_KPROF_PHASE:-none}"
 echo "Pricing shared=$TF_INKLING2_SHARED_COSTS adaptive=$TF_INKLING2_PERF_ADAPTIVE strict=$TF_INKLING2_PERF_CONTEXT_STRICT pair=$TF_INKLING2_PERF_FP8_ATTN_PAIR diagnostic=$diagnostic prefill=${TENSORFOLD_PREFILL_POLICY:-stock}/${TENSORFOLD_PREFILL_TOKENS:-default} short=$TENSORFOLD_PREFILL_SHORT_ROWS/$TENSORFOLD_PREFILL_SHORT_BURST"
@@ -254,4 +297,10 @@ if not rows or any(c["requests"] <= 0 or c["completed"] != c["requests"] or c["b
     print("Performance workload did not pass completion/budget/telemetry gates", file=sys.stderr)
     sys.exit(1)
 PY
+fi
+
+# A campaign records only successfully completed runner invocations. Diagnostic
+# files are excluded from the performance-goal manifest.
+if (( ! diagnostic )) && [[ -n "${PERF_RESULT_MANIFEST:-}" ]]; then
+  printf '%s\n' "$out.json" >> "$PERF_RESULT_MANIFEST"
 fi

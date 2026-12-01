@@ -1,0 +1,463 @@
+p72: trim DSpark head projections, skip inactive walks, batch committed context ingestion; opt-in NVFP4 V3 wide verification with GPU-counted persistent raster.
+Drafting blocks, target verifier, shared-page ownership and default behavior preserved. Persistent scheduling is an independent implementation using our V3 kernels, inspired by grouped GEMM scheduling.
+
+diff --git a/zig/src/families/inkling2/mini_dspark.zig b/zig/src/families/inkling2/mini_dspark.zig
+--- a/zig/src/families/inkling2/mini_dspark.zig
++++ b/zig/src/families/inkling2/mini_dspark.zig
+@@ -91,6 +91,26 @@
+     const v = std.c.getenv("TF_INKLING2_DRAFT_KEYED") orelse return true;
+     return v[0] != '0';
+ }
++/// Compute only the head rows requested by the current hold, without changing
++/// the full bidirectional proposal block. This is draft-only math.
++fn compactHeadOn() bool {
++    const S = struct { var on: ?bool = null; };
++    if (S.on == null) S.on = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_DSPARK_HEAD_COMPACT");
++    return S.on.?;
++}
++
++fn skipInactiveOn() bool {
++    const S = struct { var on: ?bool = null; };
++    if (S.on == null) S.on = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_DSPARK_SKIP_INACTIVE");
++    return S.on.?;
++}
++
++fn batchAbsorbOn() bool {
++    const S = struct { var on: ?bool = null; };
++    if (S.on == null) S.on = @import("mini_perf.zig").enabled("TF_INKLING2_PERF_DSPARK_ABSORB_BATCH");
++    return S.on.?;
++}
++
+ fn batchOn() bool {
+     const v = std.c.getenv("TF_INKLING2_DRAFT_BATCH") orelse return true;
+     return v[0] != '0';
+@@ -695,7 +715,18 @@
+             for (1..R + 1) |m| part = @max(part, x.tk.lane.partBytes(m, l.ctx));
+         }
+         part = @max(part, x.tk.lane.partBytes(depth, x.ue));
+-        for (1..max_batch + 1) |nb| part = @max(part, x.tk.lane.partBytes(nb * block, x.ue));
++        // Compact heads may have non-block-multiple widths. Reserve their
++        // complete shape envelope for both BF16 and the FP8 view.
++        if (compactHeadOn()) {
++            var fp8 = x.ue;
++            fp8.mode = .fp8;
++            for (1..max_batch * block + 1) |m| {
++                part = @max(part, x.tk.lane.partBytes(m, x.ue));
++                part = @max(part, x.tk.lane.partBytes(m, fp8));
++            }
++        } else for (1..max_batch + 1) |nb| {
++            part = @max(part, x.tk.lane.partBytes(nb * block, x.ue));
++        }
+         x.part = try x.alloc(part);
+     }
+ 
+@@ -1045,8 +1076,80 @@
+         }
+     }
+ 
++    /// Coalesce contiguous decode commits into three batched context
++    /// projections. No prompt/resume/rewind or duplicate lane enters this
++    /// path; those keep the original serial code. The GPU feature pointers
++    /// and K/V destinations stay per-stream. No host-side feature download.
++    fn absorbBatch(x: *Drafter, items: []const dr.Absorb) !bool {
++        if (!batchAbsorbOn() or items.len < 2 or items.len > max_batch) return false;
++        const H = hidden;
++        var starts: [max_batch]usize = undefined;
++        var lane_ids: [max_batch]usize = undefined;
++        var total: usize = 0;
++        for (items, 0..) |item, i| {
++            const f = item.features;
++            const l = x.lanes.getPtr(item.stream) orelse return false;
++            if (item.prompt or item.rows != null or f.space != .device or f.dtype != .bf16 or
++                f.row_bytes != row_bytes or f.rows == 0 or f.rows > block or
++                l.end == 0 or item.start != l.end or item.start > x.context or f.rows > x.context - item.start)
++                return false;
++            for (lane_ids[0..i]) |other| if (other == l.slot) return false;
++            lane_ids[i] = l.slot;
++            starts[i] = total;
++            total += f.rows;
++        }
++        if (total > max_batch * block or total > absorb_rows) return false;
++        // x.c has 4*absorb_rows*H BF16 elements. Its first 4*block
++        // rows hold each stream's fused features temporarily; the rest
++        // holds three contiguous layer-major batches. No new allocation.
++        if (4 * block + 3 * total > 4 * absorb_rows) return false;
++        const packed_base = x.c + 4 * block * H * 2;
++        for (items, lane_ids[0..items.len]) |item, slot| {
++            try x.ensureGlobal(slot, item.start, item.start + item.features.rows);
++        }
++        for (items, starts[0..items.len], lane_ids[0..items.len]) |item, at, slot| {
++            const f = item.features;
++            const sl = &x.slots.items[slot];
++            var a: cuda.Args = .{};
++            for ([_]u64{ f.buffer + f.offset, x.fuse, x.dflare, x.c, sl.newest }) |v| a.add(v);
++            a.add(@as(i32, @intCast(f.rows)));
++            a.add(@as(i32, H));
++            a.add(x.eps);
++            try go(x.k.fuse, x.s, .{ .x = @intCast(f.rows), .y = 4 }, 256, &a);
++            for (0..x.layers.len) |layer_idx| {
++                const dst = packed_base + (layer_idx * total + at) * H * 2;
++                const src = x.c + layer_idx * f.rows * H * 2;
++                try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(dst, src, f.rows * H * 2, x.s.handle), "batch DSpark context features");
++            }
++        }
++        for (x.layers, 0..) |ly, layer_idx| {
++            try x.tk.lane.matmulOut(x.s, packed_base + layer_idx * total * H * 2, H, total, ly.ctx, x.kv, .bf16, x.part);
++            for (items, starts[0..items.len], lane_ids[0..items.len]) |item, at, slot| {
++                const sl = &x.slots.items[slot];
++                const kv = x.kv + at * 2 * kv_width * 2;
++                var b: cuda.Args = .{};
++                for ([_]u64{ kv, kv + kv_width * 2 }) |v| b.add(v);
++                b.add(@as(i32, 2 * kv_width));
++                for ([_]u64{ ly.k_norm_ctx, sl.k[layer_idx], sl.v[layer_idx] }) |v| b.add(v);
++                b.add(@as(i32, kv_width));
++                b.add(@as(i32, @intCast(item.start)));
++                b.add(@as(i32, @intCast(sl.rings[layer_idx])));
++                b.add(x.eps);
++                b.add(x.theta);
++                try go(x.k.ctx_kv, x.s, .{ .x = @intCast(item.features.rows), .y = kv_heads }, head_dim, &b);
++            }
++        }
++        for (items) |item| {
++            const l = x.lanes.getPtr(item.stream) orelse unreachable;
++            l.end = item.start + item.features.rows;
++            l.held = 0;
++        }
++        return true;
++    }
++
+     fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
+         const x = self(ptr);
++        if (try x.absorbBatch(items)) return;
+         for (items) |item| {
+             const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+             const f = item.features;
+@@ -1103,7 +1206,7 @@
+     }
+ 
+     /// The proposal block at `anchor` through the three layers, the head's base rows and the Markov contexts.
+-    fn encodeBlock(x: *Drafter, sl: *const Slot, l: *const LaneState, anchor: u64) !void {
++    fn encodeBlock(x: *Drafter, sl: *const Slot, l: *const LaneState, anchor: u64, wanted: usize) !void {
+         const H = hidden;
+         try ops.embed(&x.tk.ops, x.s, sl.walk, 1, x.target.embed, x.target.embed_norm, x.anchor, H, x.eps);
+         var a: cuda.Args = .{};
+@@ -1157,7 +1260,7 @@
+             try x.resnorm(x.y, x.next_resid, next, x.resid, x.x, false);
+         }
+         // rows 1..7: the head's base logits, and each row's Markov context with the stream's newest f
+-        try x.mm_(x.x + H * 2, H, depth, x.draftHead(), x.base);
++        try x.mm_(x.x + H * 2, H, if (compactHeadOn()) wanted else depth, x.draftHead(), x.base);
+         var k: cuda.Args = .{};
+         for ([_]u64{ x.x + H * 2, sl.newest, x.rnn, x.rnn_bias, x.kappa }) |v| k.add(v);
+         k.add(@as(i32, depth));
+@@ -1259,7 +1362,7 @@
+             try x.ensureGlobal(l.slot, anchor, anchor + block);
+             const pending = [1]i32{@intCast(item.pending)};
+             try cuda.copy_source.enqueue(x.d, sl.walk, std.mem.sliceAsBytes(&pending), x.s);
+-            try x.encodeBlock(sl, l, anchor);
++            try x.encodeBlock(sl, l, anchor, n);
+             try x.upKeys((&item)[0..1]);
+             try x.draftWalk(sl, n);
+             l.held = @intCast(n);
+@@ -1288,14 +1391,24 @@
+         try cuda.copy_source.enqueue(x.d, sl.walk, std.mem.sliceAsBytes(&pending), x.s);
+         bi[b] = .{ .l = l, .sl = sl, .anchor = anchor, .n = @min(item.depth, depth) };
+     }
+-    try encodeBatch(x, bi[0..N]);
++    const layout = headLayout(bi[0..N], compactHeadOn());
++    try encodeBatch(x, bi[0..N], layout);
+     try x.upKeys(items);
+-    try walkBatch(x, bi[0..N]);
++    try walkBatch(x, bi[0..N], layout);
+     for (bi[0..N]) |b| b.l.held = @intCast(b.n);
+ }
+ 
++const HeadLayout = struct { rows_per_stream: usize, first: usize };
++
++fn headLayout(bi: []const BatchItem, compact: bool) HeadLayout {
++    if (!compact) return .{ .rows_per_stream = block, .first = 1 };
++    var wanted: usize = 0;
++    for (bi) |b| wanted = @max(wanted, b.n);
++    return .{ .rows_per_stream = wanted, .first = 0 };
++}
++
+ /// encodeBlock for N streams: the matmuls over all N blocks' rows at once, attention and the caches per stream.
+-fn encodeBatch(x: *Drafter, bi: []const BatchItem) !void {
++fn encodeBatch(x: *Drafter, bi: []const BatchItem, layout: HeadLayout) !void {
+     const H = hidden;
+     const N = bi.len;
+     const rows = N * block;
+@@ -1355,8 +1468,19 @@
+         const next = if (i + 1 < x.layers.len) x.layers[i + 1].input_norm else x.norm;
+         try x.resnormRows(x.y, x.next_resid, next, x.resid, x.x, false, rows);
+     }
+-    // every row's head logits (row 0 of each block unused), then each stream's Markov contexts
+-    try x.tk.lane.matmulOut(x.s, x.x, H, rows, x.draftHead(), x.base, .bf16, x.part);
++    // The attention/MLP block is unchanged. Compact only its final head
++    // projection: drop row 0 and the suffix beyond the largest grant.
++    // x.next_resid is dead after the final norm; no extra device allocation.
++    if (layout.first == 0) {
++        for (0..N) |lane_idx| {
++            const dst = x.next_resid + lane_idx * layout.rows_per_stream * H * 2;
++            const src = x.x + (lane_idx * block + 1) * H * 2;
++            try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(dst, src, layout.rows_per_stream * H * 2, x.s.handle), "compact DSpark head rows");
++        }
++        try x.tk.lane.matmulOut(x.s, x.next_resid, H, N * layout.rows_per_stream, x.draftHead(), x.base, .bf16, x.part);
++    } else {
++        try x.tk.lane.matmulOut(x.s, x.x, H, rows, x.draftHead(), x.base, .bf16, x.part);
++    }
+     for (bi, 0..) |b, s| {
+         var k: cuda.Args = .{};
+         for ([_]u64{ x.x + (s * block + 1) * H * 2, b.sl.newest, x.rnn, x.rnn_bias, x.kappa + s * depth * 3 * rank * 4 }) |v| k.add(v);
+@@ -1368,7 +1492,7 @@
+ }
+ 
+ /// draftWalk for N streams: the recurrence and picks per stream, each step's folded logits for all in one phi read.
+-fn walkBatch(x: *Drafter, bi: []const BatchItem) !void {
++fn walkBatch(x: *Drafter, bi: []const BatchItem, layout: HeadLayout) !void {
+     const V = x.vocab;
+     const N = bi.len;
+     var steps: usize = 0;
+@@ -1376,6 +1500,10 @@
+     const parts = pickParts(V);
+     for (0..steps) |j| {
+         for (bi, 0..) |b, s| {
++            // Every lane has >=1 draft. Once a lane exhausts its grant it
++            // never re-enters this hold. Keep its last latent for the dense
++            // vocab kernel, but avoid unnecessary recurrence/pick launches.
++            if (skipInactiveOn() and j >= b.n) continue;
+             var a: cuda.Args = .{};
+             for ([_]u64{ x.kappa + s * depth * 3 * rank * 4, x.rnn, x.w1, b.sl.walk }) |v| a.add(v);
+             a.add(@as(i32, @intCast(j)));
+@@ -1390,8 +1518,9 @@
+             g.add(@as(i32, rank));
+             try go(x.k.rnn_gate, x.s, .{ .x = 1 }, rank, &g);
+         }
+-        try x.vocabStep(x.base + (1 + j) * V * 2, block * V, N, j);
++        try x.vocabStep(x.base + (layout.first + j) * V * 2, layout.rows_per_stream * V, N, j);
+         for (bi, 0..) |b, s| {
++            if (skipInactiveOn() and j >= b.n) continue;
+             var c: cuda.Args = .{};
+             c.add(x.logits + s * V * 4);
+             c.add(@as(i32, @intCast(V)));
+@@ -1472,3 +1601,13 @@
+     other[10] = 99999;
+     try std.testing.expect(!supersedes(0, 300, toks[0..300], 0, 900, other[0..900]));
+ }
++
++test "compact DSpark head keeps only requested draft rows and a uniform lane stride" {
++    const bi = [_]BatchItem{
++        .{ .l = undefined, .sl = undefined, .anchor = 3, .n = 2 },
++        .{ .l = undefined, .sl = undefined, .anchor = 9, .n = 5 },
++    };
++    try std.testing.expectEqual(HeadLayout{ .rows_per_stream = 8, .first = 1 }, headLayout(&bi, false));
++    try std.testing.expectEqual(HeadLayout{ .rows_per_stream = 5, .first = 0 }, headLayout(&bi, true));
++    try std.testing.expectEqual(HeadLayout{ .rows_per_stream = 2, .first = 0 }, headLayout(bi[0..1], true));
++}
+diff --git a/zig/kernels/cuda/nvfp4_moe_v3.cuh b/zig/kernels/cuda/nvfp4_moe_v3.cuh
+--- a/zig/kernels/cuda/nvfp4_moe_v3.cuh
++++ b/zig/kernels/cuda/nvfp4_moe_v3.cuh
+@@ -320,8 +320,9 @@
+                                                       const float* __restrict__ scale, int KG, int NB,
+                                                       const int* __restrict__ items, const int* __restrict__ counts,
+                                                       const int* __restrict__ members, void* __restrict__ out, int N,
+-                                                      float limit, int skip, float limit2, uint8_t* __restrict__ out_sc) {
+-  const int nbt = (NB + WN - 1) / WN, it = blockIdx.x / nbt, cbt = blockIdx.x - it * nbt;
++                                                      float limit, int skip, float limit2, uint8_t* __restrict__ out_sc, int logical = -1) {
++  const int task = logical < 0 ? static_cast<int>(blockIdx.x) : logical;
++  const int nbt = (NB + WN - 1) / WN, it = task / nbt, cbt = task - it * nbt;
+   if (it >= __ldg(counts)) return;
+   const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+   if (e == skip || cnt <= 0) return;
+@@ -352,8 +353,9 @@
+                                                  const float* __restrict__ scale, int KG, int NB,
+                                                  const int* __restrict__ items, const int* __restrict__ counts,
+                                                  const int* __restrict__ members, void* __restrict__ out, int N,
+-                                                 float limit, int skip) {
+-  const int nbt = (NB + WN - 1) / WN, it = blockIdx.x / nbt, cbt = blockIdx.x - it * nbt;
++                                                 float limit, int skip, int logical = -1) {
++  const int task = logical < 0 ? static_cast<int>(blockIdx.x) : logical;
++  const int nbt = (NB + WN - 1) / WN, it = task / nbt, cbt = task - it * nbt;
+   if (it >= __ldg(counts)) return;
+   const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+   if (e == skip || cnt <= 0) return;
+diff --git a/zig/kernels/cuda/nvfp4_experts.cu b/zig/kernels/cuda/nvfp4_experts.cu
+--- a/zig/kernels/cuda/nvfp4_experts.cu
++++ b/zig/kernels/cuda/nvfp4_experts.cu
+@@ -1096,6 +1096,39 @@
+                                                         members, out, N, limit, skip);
+ }
+ 
++// Persistent raster over the actual GPU-produced plan count, not its host
++// capacity. Each CTA owns disjoint (expert item, column tile) tasks.
++// Keep each tile's original accumulation order and drain cp.async before reuse.
++extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_verify_softcap_tc_qq_v3_persistent(
++    const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
++    const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
++    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out_codes,
++    uint8_t* __restrict__ out_scales, int N, float gate_cap, float up_cap, int skip) {
++  const int tasks = __ldg(counts) * ((NB + 3) / 4);
++  for (int task = static_cast<int>(blockIdx.x); task < tasks; task += static_cast<int>(gridDim.x)) {
++    tf_nvfp4_experts::prompt_body_v3_halves<2, 4, 4, true, 2, true>(
++        xc, xsc, x_stride, slots, W, scale, KG, NB, items, counts, members, out_codes,
++        N, gate_cap, skip, up_cap, out_scales, task);
++    tf_common::cp_wait<0>();
++    __syncthreads();
++  }
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_nvfp4_verify_down_tc_q_v3_persistent(
++    const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xsc, int x_stride, int slots,
++    const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
++    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N, float limit,
++    int skip) {
++  const int tasks = __ldg(counts) * ((NB + 3) / 4);
++  for (int task = static_cast<int>(blockIdx.x); task < tasks; task += static_cast<int>(gridDim.x)) {
++    tf_nvfp4_experts::prompt_body_v3_8<1, 3, 4, 1, false>(
++        xc, xsc, x_stride, slots, W, scale, KG, NB, items, counts, members, out,
++        N, limit, skip, task);
++    tf_common::cp_wait<0>();
++    __syncthreads();
++  }
++}
++
+ // Inkling 2 Mini's decode experts two warps a unit (16 columns each): tf_nvfp4_softcap's and
+ // nvfp4_expert_kernel<1, 0, 4>'s outputs bit for bit (each output's MMA tile, scale word and k-ordered fmaf chain).
+ extern "C" __global__ void __launch_bounds__(128)
+diff --git a/zig/src/cuda/experts.zig b/zig/src/cuda/experts.zig
+--- a/zig/src/cuda/experts.zig
++++ b/zig/src/cuda/experts.zig
+@@ -358,6 +358,8 @@
+     v2_down: [2]Function = undefined, // tf_nvfp4_prompt_down_tc_q_v2, _v2_r8
+     v3_up: Function = undefined, // tf_nvfp4_prompt_softcap_tc_qq_v3_h (promptMoeV3, 128-pair items)
+     v3_down: Function = undefined, // tf_nvfp4_prompt_down_tc_q_v3_r8
++    v3_persistent_up: Function = undefined,
++    v3_persistent_down: Function = undefined,
+     fact_fns: [2]Function, // the decode form's sums on prompt tiles: SwiGLU gate-up, fp32 down
+     softcap: mx.Softcap = .{}, // Inkling's soft-capped SwiGLU gate-up, decode and prompt (experts_mx.zig)
+     warps: usize = 4,
+@@ -490,6 +492,10 @@
+         try e.v3_up.allowDynamicShared(promptQSmemRows(2, mx.Softcap.prompt_wn, 64));
+         e.v3_down = try mod.function("tf_nvfp4_prompt_down_tc_q_v3_r8");
+         try e.v3_down.allowDynamicShared(promptQSmemRows(1, v2_forms[1].down_wn, v2_forms[1].tile));
++        e.v3_persistent_up = try mod.function("tf_nvfp4_verify_softcap_tc_qq_v3_persistent");
++        try e.v3_persistent_up.allowDynamicShared(promptQSmemRows(2, mx.Softcap.prompt_wn, 64));
++        e.v3_persistent_down = try mod.function("tf_nvfp4_verify_down_tc_q_v3_persistent");
++        try e.v3_persistent_down.allowDynamicShared(promptQSmemRows(1, v2_forms[1].down_wn, v2_forms[1].tile));
+         for (symbols.fact, &e.fact_fns, [2]usize{ 2, 1 }, fact_wn) |name, *f, parts, wn| {
+             f.* = try mod.function(name);
+             try f.allowDynamicShared(promptSmem(parts, wn));
+@@ -581,6 +587,7 @@
+         down_wn: usize,
+         fi: usize,
+         allow_v3: bool = true,
++        persistent_ctas: usize = 0, // bounded grid; zero retains one CTA per capacity tile
+ 
+         pub fn withContext(md: V2, positions: u64, minimum: u64) V2 {
+             var selected = md;
+@@ -596,6 +603,37 @@
+         if (S.value == null) S.value = if (std.c.getenv("TF_INKLING2_PERF_MOE_V3_MIN_POS")) |raw| std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 0 else 0;
+         return S.value.?;
+     }
++    pub fn verifyMoeV3MinRows() usize {
++        const S = struct { var rows: ?usize = null; };
++        if (S.rows == null) {
++            const raw = if (std.c.getenv("TF_INKLING2_PERF_VERIFY_MOE_V3_MIN_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
++            S.rows = if (raw >= 16 and raw <= 64) raw else 0;
++        }
++        return S.rows.?;
++    }
++
++    pub fn verifyMoeV3PersistentCtas() usize {
++        const S = struct { var ctas: ?usize = null; };
++        if (S.ctas == null) {
++            const raw = if (std.c.getenv("TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 0;
++            S.ctas = if (raw >= 32 and raw <= 4096) raw else 0;
++        }
++        return S.ctas.?;
++    }
++
++    pub fn verifyMoeV3(rows: usize) ?V2 {
++        const min_rows = verifyMoeV3MinRows();
++        if (min_rows == 0 or rows < min_rows) return null;
++        var md = promptMoeV2() orelse return null;
++        if (md.fi != 1 or !promptMoeV3()) return null;
++        md.persistent_ctas = verifyMoeV3PersistentCtas();
++        return md;
++    }
++
++    fn v3Grid(tiles: usize, cap: usize) usize {
++        return if (cap == 0) tiles else @min(tiles, cap);
++    }
++
+     const v2_up_names = [2][:0]const u8{ "tf_nvfp4_prompt_softcap_tc_qq_v2", "tf_nvfp4_prompt_softcap_tc_qq_v2_h" };
+     const v2_down_names = [2][:0]const u8{ "tf_nvfp4_prompt_down_tc_q_v2", "tf_nvfp4_prompt_down_tc_q_v2_r8" };
+     /// 64-pair items (the 64-row tiles); 128-pair items (the gate-up in two halves, the down 8 row tiles a warp).
+@@ -651,8 +689,10 @@
+             a.add(caps[0]);
+             a.add(caps[1]);
+             a.add(@as(i32, -1));
+-            const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = promptQSmemRows(2, wn, 64) };
+-            try launch_.launch(if (md.fi == 1 and md.allow_v3 and promptMoeV3()) e.v3_up else e.v2_up[md.fi], cfg, s, &a);
++            const v3 = md.fi == 1 and md.allow_v3 and promptMoeV3();
++            const cap = if (v3) md.persistent_ctas else 0;
++            const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(v3Grid(items * ((nb + wn - 1) / wn), cap)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = promptQSmemRows(2, wn, 64) };
++            try launch_.launch(if (cap != 0) e.v3_persistent_up else if (v3) e.v3_up else e.v2_up[md.fi], cfg, s, &a);
+         }
+         const wn = md.down_wn;
+         const nb = l.dims / cols;
+@@ -669,8 +709,10 @@
+         a.add(@as(i32, @intCast(l.dims)));
+         a.add(@as(f32, 0.0));
+         a.add(@as(i32, -1));
+-        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = promptQSmemRows(1, wn, md.tile) };
+-        try launch_.launch(if (md.fi == 1 and md.allow_v3 and promptMoeV3()) e.v3_down else e.v2_down[md.fi], cfg, s, &a);
++        const v3 = md.fi == 1 and md.allow_v3 and promptMoeV3();
++        const cap = if (v3) md.persistent_ctas else 0;
++        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(v3Grid(items * ((nb + wn - 1) / wn), cap)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = promptQSmemRows(1, wn, md.tile) };
++        try launch_.launch(if (cap != 0) e.v3_persistent_down else if (v3) e.v3_down else e.v2_down[md.fi], cfg, s, &a);
+     }
+ 
+     /// Prompt rows on a plan of at most `items` items of 64 pairs: up (relu^2 or SwiGLU by the layer), bf16 sums down.
+@@ -762,3 +804,9 @@
+     try std.testing.expectEqual(short.fi, long.fi);
+     try std.testing.expect(md.withContext(1, 0).allow_v3);
+ }
++
++test "persistent V3 launch grid never exceeds the plan's capacity" {
++    try std.testing.expectEqual(@as(usize, 4096), Nvfp4Experts.v3Grid(4096, 0));
++    try std.testing.expectEqual(@as(usize, 384), Nvfp4Experts.v3Grid(4096, 384));
++    try std.testing.expectEqual(@as(usize, 80), Nvfp4Experts.v3Grid(80, 384));
++}
+diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling2/mini_visit.zig
+--- a/zig/src/families/inkling2/mini_visit.zig
++++ b/zig/src/families/inkling2/mini_visit.zig
+@@ -679,12 +679,16 @@
+         try ops.rowdotTc(&k.ops, s, m.s.xm, L.router, m.s.scores, 0, n, t.experts, h, t.experts, .sigmoid);
+     } else try ops.rowdot(&k.ops, s, m.s.xm, L.router, m.s.scores, n, t.experts, h, false, true);
+     try ops.topk(&k.ops, s, m.s.scores, L.router_bias, m.s.pick, m.s.rw, n, t.experts, t.topk, t.route_scale);
+-    const wide_nv = wideNvTc(r, L, h, t.expert_inter);
++    const verify_v3 = if (!r.prompt and L.experts.format == .nvfp4 and h % 64 == 0 and t.expert_inter % 64 == 0 and
++        cuda.experts_mx.prefillTcFusedQ() and L.experts.caps[0] != 0)
++        cuda.experts.Nvfp4Experts.verifyMoeV3(r.n) else null;
++    const wide_nv = wideNvTc(r, L, h, t.expert_inter) or verify_v3 != null;
+     const wide_mx = wideMxTc(r, L, h, t.expert_inter);
+     const expert_prompt = r.prompt or wide_nv or wide_mx;
+     const tc_nv = expert_prompt and (wide_nv or cuda.experts_mx.prefillTcMode() != 0) and L.experts.format == .nvfp4 and h % 64 == 0 and t.expert_inter % 64 == 0;
+-    // V2/V3 are prompt-only; preserve the separately qualified wide decode plan.
+-    const v2 = if (r.prompt and tc_nv and cuda.experts_mx.prefillTcFusedQ() and L.experts.caps[0] != 0) cuda.experts.Nvfp4Experts.promptMoeV2() else null;
++    // Verify V3 is opt-in and selected only from the graph-keyed row count;
++    // never make a captured launch depend on positions or live route counts.
++    const v2 = if (r.prompt and tc_nv and cuda.experts_mx.prefillTcFusedQ() and L.experts.caps[0] != 0) cuda.experts.Nvfp4Experts.promptMoeV2() else verify_v3;
+     const tile: usize = if (v2) |md| md.tile else if (expert_prompt) cuda.experts.promptTile(L.experts.format) else 16;
+     const items = cuda.grouped.maxItems(pairs, t.experts, tile);
+     try k.router.route(s, m.s.pick, pairs, t.experts, tile, m.s.plan);
+@@ -697,7 +701,7 @@
+             if (v2) |md| {
+                 const act_codes = m.s.act;
+                 const act_scales = m.s.act + std.mem.alignForward(usize, pairs * (t.expert_inter / 2), 256);
+-                const selected = md.withContext(@as(u64, r.last_pos) + 1, cuda.experts.Nvfp4Experts.promptMoeV3MinPos());
++                const selected = if (r.prompt) md.withContext(@as(u64, r.last_pos) + 1, cuda.experts.Nvfp4Experts.promptMoeV3MinPos()) else md;
+                 try k.nv.runPromptV2(s, selected, m.s.x_tc_codes, m.s.x_tc_scales, h, t.topk, t.expert_inter, L.experts, m.s.plan, act_codes, act_scales, m.s.y, items);
+             } else if (cuda.experts_mx.prefillTcFusedQ()) {
+                 const act_codes = m.s.act;

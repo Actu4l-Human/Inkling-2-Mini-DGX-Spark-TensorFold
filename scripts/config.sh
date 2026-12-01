@@ -59,7 +59,7 @@ XGRAMMAR_REF=97787376faee5ed8466cfad57c99855e4ce2f6aa
 # with PTX ISA 9.2's native cvt instructions on sm_121a (nvcc 13.2+). NATIVE_FP_DECODE=0 builds the generic decode.
 NATIVE_FP_DECODE="${NATIVE_FP_DECODE:-1}"
 TF_TAG="c4-${TF_REF:0:7}"
-IMAGE="${IMAGE:-tensorfold-inkling2-perf:${TF_TAG}-p71-v3}"
+IMAGE="${IMAGE:-tensorfold-inkling2-perf:${TF_TAG}-p72-v3}"
 image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
     cat patches/*.patch 2>/dev/null

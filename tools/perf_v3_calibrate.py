@@ -62,14 +62,17 @@ def capture(a):
     # settings, including diagnostic/override markers separately.
     env = dict(x.split("=",1) for x in entries if "=" in x)
     geometry = {k: I.flag(argv,flag) for k,flag in
-                (("context","--context"),("parallel","--parallel"),("kv","--kv-cache"),("name","--name"))}
+                (("context","--context"),("parallel","--parallel"),("kv","--kv-cache"),("name","--name"),
+                 ("prompt_cache_gib","--prompt-cache-gib"),("max_tokens","--max-tokens"),("drafter","--drafter"))}
     out = {"schema":1,"profile":a.profile,"container_id":cid,"image_id":image,
            "geometry":geometry,"hardware":hardware(),"tuning":signature(env),
            "depth_cap":env.get("TF_INKLING2_PERF_SHARED_DEPTH","0"),
            "trace":env.get("TF_INKLING2_PERF_TRACE") == "1",
            "shared_costs":env.get("TF_INKLING2_SHARED_COSTS"),
            "adaptive":env.get("TF_INKLING2_PERF_ADAPTIVE"),
-           "calibration_active":any(env.get(k) for k in OVERRIDES | {"TF_INKLING2_PERF_VERIFY_MS"})}
+           "memory_reserve_gib":env.get("TENSORFOLD_MEMORY_RESERVE_GIB"),
+           "calibration_active":any(env.get(k) for k in OVERRIDES | {"TF_INKLING2_PERF_VERIFY_MS"}),
+           "calibration_sha256":I.digest({k:env[k] for k in sorted(OVERRIDES | {"TF_INKLING2_PERF_VERIFY_MS"}) if env.get(k)})}
     B.atomic_json(a.output,out)
 
 def trace_input(path):

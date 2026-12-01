@@ -26,6 +26,9 @@ V3_FLAGS=(
   TF_INKLING2_PERF_COMPACT_SCALES
   TF_INKLING2_PERF_SCALE_TRACE
   TF_INKLING2_PERF_HYBRID_BV_SHADOW
+  TF_INKLING2_PERF_DSPARK_HEAD_COMPACT
+  TF_INKLING2_PERF_DSPARK_SKIP_INACTIVE
+  TF_INKLING2_PERF_DSPARK_ABSORB_BATCH
 )
 v3_defaults() {
   local key value
@@ -35,11 +38,14 @@ v3_defaults() {
     export "$key=$value"
   done
   export TF_INKLING2_PERF_MOE_V3_MIN_POS="${TF_INKLING2_PERF_MOE_V3_MIN_POS:-0}"
+  export TF_INKLING2_PERF_VERIFY_MOE_V3_MIN_ROWS="${TF_INKLING2_PERF_VERIFY_MOE_V3_MIN_ROWS:-0}"
+  export TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS="${TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS:-0}"
 }
 v3_reset() {
   local key
   for key in "${V3_FLAGS[@]}"; do export "$key=0"; done
   export TF_INKLING2_PERF_MOE_V3_MIN_POS=0
+  export TF_INKLING2_PERF_VERIFY_MOE_V3_MIN_ROWS=0 TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS=0
 }
 v3_enable_prefill() {
   export TF_INKLING2_PROMPT_ATTN_V2=1
@@ -110,6 +116,24 @@ v3_validate() {
   fi
   if [[ "$TF_INKLING2_PERF_MOE_V3_MIN_POS" != 0 ]]; then
     [[ "$TF_INKLING2_PROMPT_MOE_V2" == 1 && "$TF_INKLING2_PROMPT_MOE_V3" == 1 && "$TF_INKLING2_PROMPT_MOE_V2_MODE" == 0 ]] || { echo "contextual MoE V3 requires the 128-pair v2/v3 form" >&2; return 1; }
+  fi
+  if [[ "$TF_INKLING2_PERF_DSPARK_HEAD_COMPACT" == 1 || "$TF_INKLING2_PERF_DSPARK_SKIP_INACTIVE" == 1 || "$TF_INKLING2_PERF_DSPARK_ABSORB_BATCH" == 1 ]]; then
+    [[ "$DRAFTS" == 1 && ( "$DRAFTER" == hybrid || "$DRAFTER" == dspark ) ]] || { echo "p72 draft optimizations require DSpark" >&2; return 1; }
+  fi
+  if [[ ! "$TF_INKLING2_PERF_VERIFY_MOE_V3_MIN_ROWS" =~ ^(0|1[6-9]|[2-5][0-9]|6[0-4])$ ]]; then
+    echo "p72 verify MoE V3 threshold must be 0 or 16..64" >&2; return 1
+  fi
+  if [[ ! "$TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS" =~ ^(0|[1-9][0-9]{1,3})$ ]]; then
+    echo "p72 persistent CTAs must be 0 or 32..4096" >&2; return 1
+  fi
+  if (( TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS != 0 && (TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS < 32 || TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS > 4096) )); then
+    echo "p72 persistent CTAs must be 0 or 32..4096" >&2; return 1
+  fi
+  if (( TF_INKLING2_PERF_VERIFY_MOE_V3_MIN_ROWS != 0 )); then
+    [[ "$TF_INKLING2_PROMPT_MOE_V2" == 1 && "$TF_INKLING2_PROMPT_MOE_V3" == 1 && "$TF_INKLING2_PROMPT_MOE_V2_MODE" == 0 && "$NATIVE_FP_DECODE" == 1 ]] || {
+      echo "p72 wide V3 requires native 128-pair V2/V3 kernels" >&2; return 1; }
+  elif (( TF_INKLING2_PERF_VERIFY_MOE_V3_CTAS != 0 )); then
+    echo "persistent grid requires wide verification V3" >&2; return 1
   fi
   return 0
 }
